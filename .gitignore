@@ -1,0 +1,23 @@
+# Build artifacts
+build/
+build_*/
+dist/
+*.egg-info/
+*.so
+*.o
+*.d
+*.ninja
+.ninja_deps
+.ninja_log
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Editor / OS files
+.DS_Store
+*.swp
+*.swo
+.vscode/
+.idea/
