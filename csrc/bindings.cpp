@@ -13,8 +13,10 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> compute_s_glob_3_cuda(
   TORCH_CHECK(Q_rot.is_cuda() && Q_rot.dtype() == torch::kBFloat16 && Q_rot.is_contiguous());
   TORCH_CHECK(K_rot.is_cuda() && K_rot.dtype() == torch::kBFloat16 && K_rot.is_contiguous());
   TORCH_CHECK(V_rot.is_cuda() && V_rot.dtype() == torch::kBFloat16 && V_rot.is_contiguous());
-  int BH = Q_rot.size(0);
-  int N  = Q_rot.size(1);
+  int BH  = Q_rot.size(0);
+  int N_q = Q_rot.size(1);
+  int N_k = K_rot.size(1);
+  TORCH_CHECK(K_rot.size(0) == BH && V_rot.size(0) == BH && V_rot.size(1) == N_k);
   auto opts = Q_rot.options().dtype(torch::kFloat32);
   auto s_q = torch::empty({BH}, opts);
   auto s_k = torch::empty({BH}, opts);
@@ -22,7 +24,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> compute_s_glob_3_cuda(
   subfold::launch_compute_s_glob_3(
       Q_rot.data_ptr(), K_rot.data_ptr(), V_rot.data_ptr(),
       s_q.data_ptr<float>(), s_k.data_ptr<float>(), s_v.data_ptr<float>(),
-      BH, N, c10::cuda::getCurrentCUDAStream().stream());
+      BH, N_q, N_k, c10::cuda::getCurrentCUDAStream().stream());
   return {s_q, s_k, s_v};
 }
 
@@ -74,24 +76,31 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> qk_smooth_stats_cuda(
 }
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
-qk_global_smooth_bk_cuda(torch::Tensor Q_rot, torch::Tensor K_rot, int N_valid) {
+qk_global_smooth_bk_cuda(torch::Tensor Q_rot, torch::Tensor K_rot, int N_valid, int N_q_valid) {
   TORCH_CHECK(Q_rot.is_cuda() && Q_rot.dtype() == torch::kBFloat16 && Q_rot.is_contiguous());
   TORCH_CHECK(K_rot.is_cuda() && K_rot.dtype() == torch::kBFloat16 && K_rot.is_contiguous());
   int BH = Q_rot.size(0);
-  int N_stride = Q_rot.size(1);
-  if (N_valid <= 0 || N_valid > N_stride) N_valid = N_stride;
-  int N_pad = ((N_valid + 127) / 128) * 128;
+  TORCH_CHECK(K_rot.size(0) == BH);
+  int N_q_stride = Q_rot.size(1);
+  int N_k_stride = K_rot.size(1);
+  int N_k_valid  = (N_valid <= 0 || N_valid > N_k_stride) ? N_k_stride : N_valid;
+  int N_q_val    = N_q_valid;
+  if (N_q_val <= 0) {
+    N_q_val = (N_q_stride == N_k_stride) ? N_k_valid : N_q_stride;
+  }
+  if (N_q_val > N_q_stride) N_q_val = N_q_stride;
+  int N_k_pad = ((N_k_valid + 127) / 128) * 128;
   auto opts_f32 = Q_rot.options().dtype(torch::kFloat32);
   auto s_q = torch::empty({BH}, opts_f32);
   auto s_k = torch::empty({BH}, opts_f32);
   auto q_mean_rot = torch::empty({BH, 128}, opts_f32);
   auto k_mean_rot = torch::empty({BH, 128}, opts_f32);
-  auto b_k = torch::empty({BH, N_pad}, Q_rot.options());  // BF16 [BH, N_pad]
+  auto b_k = torch::empty({BH, N_k_pad}, Q_rot.options());  // BF16 [BH, N_k_pad]
   subfold::launch_qk_global_smooth_bk(
       Q_rot.data_ptr(), K_rot.data_ptr(),
       s_q.data_ptr<float>(), s_k.data_ptr<float>(),
       q_mean_rot.data_ptr<float>(), k_mean_rot.data_ptr<float>(), b_k.data_ptr(),
-      BH, N_stride, N_pad, N_valid, c10::cuda::getCurrentCUDAStream().stream());
+      BH, N_q_stride, N_q_val, N_k_stride, N_k_pad, N_k_valid, c10::cuda::getCurrentCUDAStream().stream());
   return {s_q, s_k, q_mean_rot, k_mean_rot, b_k};
 }
 
@@ -188,13 +197,19 @@ prepack_qkv_fast_cuda(
     TORCH_CHECK(W_v->is_cuda() && W_v->dtype() == torch::kBFloat16 && W_v->is_contiguous());
   }
 
-  const int BH     = q3.size(0);
-  const int N_orig = q3.size(1);
-  const int N_pad  = ((N_orig + 127) / 128) * 128;
-  const int T      = N_pad / 128;
-  const int V_dim  = eff_v_fold ? 160 : 128;
+  const int BH       = q3.size(0);
+  const int N_q_orig = q3.size(1);
+  const int N_k_orig = k3.size(1);
+  TORCH_CHECK(k3.size(0) == BH && v3.size(0) == BH && v3.size(1) == N_k_orig &&
+              q3.size(2) == 128 && k3.size(2) == 128 && v3.size(2) == 128,
+              "Expected q3 [BH, N_q, 128] and k3/v3 [BH, N_k, 128]");
+  const int N_q_pad  = ((N_q_orig + 127) / 128) * 128;
+  const int N_k_pad  = ((N_k_orig + 127) / 128) * 128;
+  const int T_k      = N_k_pad / 128;
+  const int V_dim    = eff_v_fold ? 160 : 128;
+  const int N_max    = std::max(N_q_orig, N_k_orig);
 
-  const size_t bytes_per_head = size_t(N_orig) * 128 * 2;
+  const size_t bytes_per_head = size_t(N_max) * 128 * 2;
   int chunk_bh = BH;
   if (l2_budget_mb > 0 && bytes_per_head > 0) {
     size_t budget = size_t(l2_budget_mb) * 1024ULL * 1024ULL;
@@ -207,30 +222,30 @@ prepack_qkv_fast_cuda(
   auto opts_f32 = q3.options().dtype(torch::kFloat32);
   auto stream   = c10::cuda::getCurrentCUDAStream().stream();
 
-  auto Q_fp4      = torch::empty({BH, N_pad, 96}, opts_u8);
-  auto Q_sf       = torch::empty({BH, N_pad, 12}, opts_u8);
+  auto Q_fp4      = torch::empty({BH, N_q_pad, 96}, opts_u8);
+  auto Q_sf       = torch::empty({BH, N_q_pad, 12}, opts_u8);
   auto s_q_glob   = torch::empty({BH}, opts_f32);
-  auto K_fp4      = torch::empty({BH, N_pad, 96}, opts_u8);
-  auto K_sf       = torch::empty({BH, N_pad, 12}, opts_u8);
+  auto K_fp4      = torch::empty({BH, N_k_pad, 96}, opts_u8);
+  auto K_sf       = torch::empty({BH, N_k_pad, 12}, opts_u8);
   auto s_k_glob   = torch::empty({BH}, opts_f32);
   auto k_mean_f32 = torch::empty({BH, 128}, opts_f32);
-  auto V_fp4_t    = torch::empty({BH, V_dim, N_pad / 2}, opts_u8);
-  auto V_sf_t     = torch::empty({BH, V_dim, N_pad / 16}, opts_u8);
-  auto mu_tilde   = torch::empty({BH, T, 128}, opts_f32);
+  auto V_fp4_t    = torch::empty({BH, V_dim, N_k_pad / 2}, opts_u8);
+  auto V_sf_t     = torch::empty({BH, V_dim, N_k_pad / 16}, opts_u8);
+  auto mu_tilde   = torch::empty({BH, T_k, 128}, opts_f32);
   auto s_v_glob   = torch::empty({BH}, opts_f32);
 
   // Compute FP32 raw K mean once so K centering happens in FP32 inside bmm_rot128<1>
   // before BF16 rounding (avoids BF16 precision loss on high-DC heads).
   {
-    int nc_m = subfold::k_smooth_stats_l2_nchunks(BH, N_orig);
+    int nc_m = subfold::k_smooth_stats_l2_nchunks(BH, N_k_orig);
     auto k_mean_part = torch::empty({BH, nc_m, 128}, opts_f32);
     subfold::launch_fast_mean_dim1_f32(
         k3.data_ptr(), k_mean_f32.data_ptr<float>(), k_mean_part.data_ptr<float>(),
-        BH, N_orig, nc_m, stream);
+        BH, N_k_orig, nc_m, stream);
   }
 
-  // Single L2-resident scratch buffer and single zeroed amax buffer for Q, K, V.
-  auto rot_buf  = torch::empty({chunk_bh, N_orig, 128}, q3.options());
+  // Single L2-resident scratch buffer (contiguous flat [c, N_q_orig or N_k_orig, 128]) and zeroed amax buffer.
+  auto rot_buf  = torch::empty({chunk_bh, N_max, 128}, q3.options());
   auto amax_qkv = torch::empty({3, BH}, opts_f32);
   cudaMemsetAsync(amax_qkv.data_ptr<float>(), 0, size_t(3) * BH * sizeof(float), stream);
   float* amax_q_ptr = amax_qkv.data_ptr<float>();
@@ -240,37 +255,37 @@ prepack_qkv_fast_cuda(
   // Q pipeline: fused bmm_rot128 + amax_q -> pack_qk_192_pdl.
   for (int h0 = 0; h0 < BH; h0 += chunk_bh) {
     int c = std::min(chunk_bh, BH - h0);
-    auto rot_c = rot_buf.narrow(0, 0, c);
+    void* rot_ptr = rot_buf.data_ptr();
     subfold::launch_bmm_rot128_q_amax(
         q3.narrow(0, h0, c).data_ptr(),
         W_qk.narrow(0, h0, c).data_ptr(),
-        rot_c.data_ptr(),
-        amax_q_ptr + h0, c, N_orig, (h0 > 0) ? 1 : 0, stream);
+        rot_ptr,
+        amax_q_ptr + h0, c, N_q_orig, (h0 > 0) ? 1 : 0, stream);
     subfold::launch_pack_qk_192_pdl(
-        rot_c.data_ptr(),
-        Q_fp4.data_ptr<uint8_t>() + size_t(h0) * N_pad * 96,
-        Q_sf.data_ptr<uint8_t>()  + size_t(h0) * N_pad * 12,
+        rot_ptr,
+        Q_fp4.data_ptr<uint8_t>() + size_t(h0) * N_q_pad * 96,
+        Q_sf.data_ptr<uint8_t>()  + size_t(h0) * N_q_pad * 12,
         amax_q_ptr + h0, s_q_glob.data_ptr<float>() + h0, nullptr,
-        c, N_orig, N_pad, N_orig, true, use_4over6_qkv, true, false, stream);
+        c, N_q_orig, N_q_pad, N_q_orig, true, use_4over6_qkv, true, false, stream);
   }
 
   // K pipeline: pre-BF16 FP32 centered bmm_rot128<1> + amax_k -> pack_qk_192_pdl.
   for (int h0 = 0; h0 < BH; h0 += chunk_bh) {
     int c = std::min(chunk_bh, BH - h0);
-    auto rot_c = rot_buf.narrow(0, 0, c);
+    void* rot_ptr = rot_buf.data_ptr();
     subfold::launch_bmm_rot128_k_centered_amax(
         k3.narrow(0, h0, c).data_ptr(),
         W_qk.narrow(0, h0, c).data_ptr(),
-        rot_c.data_ptr(),
+        rot_ptr,
         amax_k_ptr + h0,
         k_mean_f32.data_ptr<float>() + size_t(h0) * 128,
-        c, N_orig, 1, stream);
+        c, N_k_orig, 1, stream);
     subfold::launch_pack_qk_192_pdl(
-        rot_c.data_ptr(),
-        K_fp4.data_ptr<uint8_t>() + size_t(h0) * N_pad * 96,
-        K_sf.data_ptr<uint8_t>()  + size_t(h0) * N_pad * 12,
+        rot_ptr,
+        K_fp4.data_ptr<uint8_t>() + size_t(h0) * N_k_pad * 96,
+        K_sf.data_ptr<uint8_t>()  + size_t(h0) * N_k_pad * 12,
         amax_k_ptr + h0, s_k_glob.data_ptr<float>() + h0, nullptr,
-        c, N_orig, N_pad, N_orig, false, use_4over6_qkv, true, false, stream);
+        c, N_k_orig, N_k_pad, N_k_orig, false, use_4over6_qkv, true, false, stream);
   }
 
   // V pipeline: PDL overlap + early-trigger pack_v -> subfold_attn_sm120.
@@ -278,7 +293,7 @@ prepack_qkv_fast_cuda(
   const bool need_v_rot_tensor = bf16_peel_read && do_v_bmm;
   torch::Tensor V_rot_alloc;
   if (need_v_rot_tensor) {
-    V_rot_alloc = torch::empty({BH, N_orig, 128}, v3.options());
+    V_rot_alloc = torch::empty({BH, N_k_orig, 128}, v3.options());
     V_rot_opt = V_rot_alloc;
   } else if (bf16_peel_read) {
     V_rot_opt = v3;
@@ -288,23 +303,23 @@ prepack_qkv_fast_cuda(
     int c = std::min(chunk_bh, BH - h0);
     const void* v_src_ptr = nullptr;
     if (do_v_bmm) {
-      auto v_dst = need_v_rot_tensor ? V_rot_alloc.narrow(0, h0, c) : rot_buf.narrow(0, 0, c);
+      void* v_dst_ptr = need_v_rot_tensor ? V_rot_alloc.narrow(0, h0, c).data_ptr() : rot_buf.data_ptr();
       // Writing disjoint V_rot_alloc has no dependency on pack_qk<K>, so wait_prior_pdl = 0.
       subfold::launch_bmm_rot128_v_stats(
           v3.narrow(0, h0, c).data_ptr(),
           W_v->narrow(0, h0, c).data_ptr(),
-          v_dst.data_ptr(),
-          mu_tilde.data_ptr<float>() + size_t(h0) * T * 128,
+          v_dst_ptr,
+          mu_tilde.data_ptr<float>() + size_t(h0) * T_k * 128,
           amax_v_ptr + h0,
-          c, N_orig, need_v_rot_tensor ? 0 : 1, stream);
-      v_src_ptr = v_dst.data_ptr();
+          c, N_k_orig, need_v_rot_tensor ? 0 : 1, stream);
+      v_src_ptr = v_dst_ptr;
     } else {
       v_src_ptr = v3.narrow(0, h0, c).data_ptr();
       subfold::launch_block128_mu_amax_only(
           v_src_ptr,
-          mu_tilde.data_ptr<float>() + size_t(h0) * T * 128,
+          mu_tilde.data_ptr<float>() + size_t(h0) * T_k * 128,
           amax_v_ptr + h0,
-          c, N_orig, N_orig, stream);
+          c, N_k_orig, N_k_orig, stream);
     }
     // Always early-trigger pack_v so subfold_attn_sm120 starts Q load + K TMA + QK(0) during pack_v quant.
     // (When do_v_bmm && !need_v_rot_tensor && more chunks, next bmm_rot128<2> waits via pdl_wait before writing rot_buf.)
@@ -312,11 +327,11 @@ prepack_qkv_fast_cuda(
     const bool v_pdl_preload = !do_v_bmm;
     subfold::launch_pack_v_transposed_pdl(
         v_src_ptr,
-        V_fp4_t.data_ptr<uint8_t>() + size_t(h0) * V_dim * (N_pad / 2),
-        V_sf_t.data_ptr<uint8_t>()  + size_t(h0) * V_dim * (N_pad / 16),
+        V_fp4_t.data_ptr<uint8_t>() + size_t(h0) * V_dim * (N_k_pad / 2),
+        V_sf_t.data_ptr<uint8_t>()  + size_t(h0) * V_dim * (N_k_pad / 16),
         amax_v_ptr + h0, s_v_glob.data_ptr<float>() + h0,
-        mu_tilde.data_ptr<float>() + size_t(h0) * T * 128,
-        c, N_orig, N_pad, N_orig, use_4over6_qkv, eff_v_fold, early_trig, v_pdl_preload, stream);
+        mu_tilde.data_ptr<float>() + size_t(h0) * T_k * 128,
+        c, N_k_orig, N_k_pad, N_k_orig, use_4over6_qkv, eff_v_fold, early_trig, v_pdl_preload, stream);
   }
 
   return {Q_fp4, Q_sf, s_q_glob, K_fp4, K_sf, s_k_glob, V_fp4_t, V_sf_t, mu_tilde, s_v_glob, V_rot_opt};
@@ -430,6 +445,72 @@ basis_subsample_qkv_cuda(
       BH, N, n_blks, blk_stride, n_sel_blks, rem, N_sub,
       c10::cuda::getCurrentCUDAStream().stream());
   return {qs, ks, vs_opt, vn_opt};
+}
+
+torch::Tensor basis_subsample_single_cuda(
+    torch::Tensor X_in,
+    c10::optional<torch::Tensor> x_mean,
+    int n_blks,
+    int blk_stride,
+    int n_sel_blks,
+    int rem) {
+  TORCH_CHECK(X_in.is_cuda() && X_in.dtype() == torch::kBFloat16 && X_in.is_contiguous());
+  const int BH    = X_in.size(0);
+  const int N     = X_in.size(1);
+  const int N_sub = n_sel_blks * 128 + rem;
+  auto xs = torch::empty({BH, N_sub, 128}, X_in.options());
+  const void* xm_ptr = nullptr;
+  if (x_mean.has_value()) {
+    TORCH_CHECK(x_mean->is_cuda() && x_mean->dtype() == torch::kBFloat16 && x_mean->is_contiguous());
+    xm_ptr = x_mean->data_ptr();
+  }
+  subfold::launch_basis_subsample_single(
+      X_in.data_ptr(), xm_ptr, xs.data_ptr(),
+      BH, N, n_blks, blk_stride, n_sel_blks, rem, N_sub,
+      c10::cuda::getCurrentCUDAStream().stream());
+  return xs;
+}
+
+std::tuple<torch::Tensor, c10::optional<torch::Tensor>, c10::optional<torch::Tensor>>
+basis_subsample_kv_cuda(
+    torch::Tensor K_in,
+    c10::optional<torch::Tensor> V_in,
+    c10::optional<torch::Tensor> k_mean,
+    int n_blks,
+    int blk_stride,
+    int n_sel_blks,
+    int rem) {
+  TORCH_CHECK(K_in.is_cuda() && K_in.dtype() == torch::kBFloat16 && K_in.is_contiguous());
+  const int BH    = K_in.size(0);
+  const int N     = K_in.size(1);
+  const int N_sub = n_sel_blks * 128 + rem;
+  auto ks = torch::empty({BH, N_sub, 128}, K_in.options());
+  c10::optional<torch::Tensor> vs_opt = c10::nullopt;
+  c10::optional<torch::Tensor> vn_opt = c10::nullopt;
+  const void* v_ptr = nullptr;
+  void* vs_ptr = nullptr;
+  float* vn_ptr = nullptr;
+  if (V_in.has_value()) {
+    TORCH_CHECK(V_in->is_cuda() && V_in->dtype() == torch::kBFloat16 && V_in->is_contiguous());
+    auto vs = torch::empty({BH, N_sub, 128}, V_in->options());
+    auto vn = torch::empty({BH, N_sub}, V_in->options().dtype(torch::kFloat32));
+    v_ptr  = V_in->data_ptr();
+    vs_ptr = vs.data_ptr();
+    vn_ptr = vn.data_ptr<float>();
+    vs_opt = vs;
+    vn_opt = vn;
+  }
+  const void* km_ptr = nullptr;
+  if (k_mean.has_value()) {
+    TORCH_CHECK(k_mean->is_cuda() && k_mean->dtype() == torch::kBFloat16 && k_mean->is_contiguous());
+    km_ptr = k_mean->data_ptr();
+  }
+  subfold::launch_basis_subsample_kv(
+      K_in.data_ptr(), v_ptr, km_ptr,
+      ks.data_ptr(), vs_ptr, vn_ptr,
+      BH, N, n_blks, blk_stride, n_sel_blks, rem, N_sub,
+      c10::cuda::getCurrentCUDAStream().stream());
+  return {ks, vs_opt, vn_opt};
 }
 
 torch::Tensor batched_cholesky_trsm_cuda(
@@ -584,22 +665,30 @@ torch::Tensor subfold_attn_sm120_cuda(
     torch::Tensor s_q_glob, torch::Tensor s_k_glob, torch::Tensor s_v_glob,
     float inv_sqrt_d, float peel_delta,
     bool peel_enabled, bool bf16_peel_read, bool use_4over6_p,
-    int N_valid, bool v_fold) {
+    int N_valid, bool v_fold, int N_q_valid) {
   TORCH_CHECK(Q_fp4.is_cuda() && Q_fp4.is_contiguous());
   TORCH_CHECK(K_fp4.is_cuda() && K_fp4.is_contiguous());
   TORCH_CHECK(V_fp4_t.is_cuda() && V_fp4_t.is_contiguous());
-  int BH = Q_fp4.size(0);
-  int N  = Q_fp4.size(1);
-  TORCH_CHECK(N % 128 == 0, "N must be a multiple of 128");
-  if (N_valid <= 0 || N_valid > N) N_valid = N;
+  int BH      = Q_fp4.size(0);
+  int N_q_pad = Q_fp4.size(1);
+  int N_k_pad = K_fp4.size(1);
+  TORCH_CHECK(K_fp4.size(0) == BH && V_fp4_t.size(0) == BH, "BH mismatch between Q, K, V");
+  TORCH_CHECK(N_q_pad % 128 == 0 && N_k_pad % 128 == 0, "N_q_pad and N_k_pad must be multiples of 128");
+  int N_k_val = (N_valid <= 0 || N_valid > N_k_pad) ? N_k_pad : N_valid;
+  int N_q_val = N_q_valid;
+  if (N_q_val <= 0) {
+    N_q_val = (N_q_pad == N_k_pad) ? N_k_val : N_q_pad;
+  }
+  if (N_q_val > N_q_pad) N_q_val = N_q_pad;
   const void* v_rot_ptr = nullptr;
-  int N_bf16_stride = N_valid;
+  int N_k_bf16_stride = N_k_val;
   if (bf16_peel_read) {
     TORCH_CHECK(V_rot_bf16.has_value() && V_rot_bf16->is_cuda() && V_rot_bf16->is_contiguous());
     v_rot_ptr = V_rot_bf16->data_ptr();
-    N_bf16_stride = V_rot_bf16->size(1);
+    N_k_bf16_stride = V_rot_bf16->size(1);
   }
-  auto O_128 = torch::empty({BH, N_bf16_stride, 128}, Q_fp4.options().dtype(torch::kBFloat16));
+  int N_q_out_stride = N_q_val;
+  auto O_128 = torch::empty({BH, N_q_out_stride, 128}, Q_fp4.options().dtype(torch::kBFloat16));
   int bias_mode = 0;
   const void* dsq_ptr = nullptr;
   const void* dsk_ptr = nullptr;
@@ -610,7 +699,7 @@ torch::Tensor subfold_attn_sm120_cuda(
     dsq_ptr = dS_q->data_ptr();
     dsk_ptr = dS_k->data_ptr();
   } else if (dS_q.has_value()) {
-    bias_mode = 1;  // 1D b_K [BH, N] BF16
+    bias_mode = 1;  // 1D b_K [BH, N_k_pad] BF16
     TORCH_CHECK(dS_q->is_cuda() && dS_q->dtype() == torch::kBFloat16 && dS_q->is_contiguous());
     dsq_ptr = dS_q->data_ptr();
   }
@@ -623,7 +712,8 @@ torch::Tensor subfold_attn_sm120_cuda(
       dsq_ptr, dsk_ptr, mu_tilde.data_ptr<float>(),
       s_q_glob.data_ptr<float>(), s_k_glob.data_ptr<float>(), s_v_glob.data_ptr<float>(),
       O_128.data_ptr(),
-      BH, N, N_valid, N_bf16_stride, inv_sqrt_d, peel_delta,
+      BH, N_q_pad, N_q_val, N_q_out_stride,
+      N_k_pad, N_k_val, N_k_bf16_stride, inv_sqrt_d, peel_delta,
       bias_mode, peel_enabled, bf16_peel_read, use_4over6_p, v_fold,
       c10::cuda::getCurrentCUDAStream().stream());
   return O_128;
@@ -678,12 +768,23 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("q_mean") = py::none(), py::arg("k_mean") = py::none(),
         py::arg("n_blks") = 0, py::arg("blk_stride") = 1,
         py::arg("n_sel_blks") = 0, py::arg("rem") = 0);
+  m.def("basis_subsample_single", &basis_subsample_single_cuda,
+        "Fused basis single-tensor (Q) subsampling and optional mean subtraction",
+        py::arg("X_in"), py::arg("x_mean") = py::none(),
+        py::arg("n_blks") = 0, py::arg("blk_stride") = 1,
+        py::arg("n_sel_blks") = 0, py::arg("rem") = 0);
+  m.def("basis_subsample_kv", &basis_subsample_kv_cuda,
+        "Fused basis K/V subsampling, K mean subtraction, Block-128 V centering, and L2 norm",
+        py::arg("K_in"), py::arg("V_in") = py::none(),
+        py::arg("k_mean") = py::none(),
+        py::arg("n_blks") = 0, py::arg("blk_stride") = 1,
+        py::arg("n_sel_blks") = 0, py::arg("rem") = 0);
   m.def("qk_smooth_stats", &qk_smooth_stats_cuda,
         "Fused read-only Q/K global scales and K rotated mean",
         py::arg("Q_rot"), py::arg("K_rot"), py::arg("N_valid") = -1);
   m.def("qk_global_smooth_bk", &qk_global_smooth_bk_cuda,
-        "Zero-pad global Q+K smoothing stats and 1D bias b_K [BH, N_pad]",
-        py::arg("Q_rot"), py::arg("K_rot"), py::arg("N_valid") = -1);
+        "Zero-pad global Q+K smoothing stats and 1D bias b_K [BH, N_k_pad]",
+        py::arg("Q_rot"), py::arg("K_rot"), py::arg("N_valid") = -1, py::arg("N_q_valid") = -1);
   m.def("block128_center", &block128_center_cuda,
         "Block-128 centering (BF16)");
   m.def("block128_center_f32_sglob", &block128_center_f32_sglob_cuda,
@@ -703,7 +804,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("test_mma_nvfp4", &test_mma_nvfp4_cuda,
         "Unit test for SM120 NVFP4 m16n8k64 PTX");
   m.def("subfold_attn_sm120", &subfold_attn_sm120_cuda,
-        "Fused SM120 SubFold-FP4 attention kernel (192/160 or 192/128)",
+        "Fused SM120 SubFold-FP4 attention kernel (192/160 or 192/128, native N_q != N_k)",
         py::arg("Q_fp4"), py::arg("Q_sf"),
         py::arg("K_fp4"), py::arg("K_sf"),
         py::arg("V_fp4_t"), py::arg("V_sf_t"),
@@ -712,5 +813,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("s_q_glob"), py::arg("s_k_glob"), py::arg("s_v_glob"),
         py::arg("inv_sqrt_d"), py::arg("peel_delta"),
         py::arg("peel_enabled"), py::arg("bf16_peel_read"), py::arg("use_4over6_p"),
-        py::arg("N_valid") = -1, py::arg("v_fold") = true);
+        py::arg("N_valid") = -1, py::arg("v_fold") = true, py::arg("N_q_valid") = -1);
 }

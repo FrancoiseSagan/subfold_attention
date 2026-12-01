@@ -8,8 +8,69 @@ namespace subfold {
 // ============================================================================
 // Fused Basis Subsample + Mean Sub + Block-128 V Centering + L2 Norm
 //   Replaces 8 separate PyTorch copy/mean/sub/norm kernels in compute_subfold_bases!
+//   Supports Q+K+V (HAS_Q=true, N_q == N_k), K+V only (HAS_Q=false), and single-tensor Q.
 // ============================================================================
-template <bool HAS_V, bool SUB_QM, bool SUB_KM>
+template <bool SUB_XM>
+__global__ void basis_subsample_single_kernel(
+    const __nv_bfloat16* __restrict__ X_in,
+    const __nv_bfloat16* __restrict__ x_mean,
+    __nv_bfloat16* __restrict__ xs_out,
+    int N,
+    int n_blks,
+    int blk_stride,
+    int n_sel_blks,
+    int rem,
+    int N_sub) {
+  int bh      = blockIdx.y;
+  int blk_out = blockIdx.x;
+  int col_vec = threadIdx.x & 15;
+  int row_grp = threadIdx.x >> 4;
+
+  const bool is_tail = (blk_out >= n_sel_blks);
+  const int src_base = is_tail ? (n_blks * 128) : (blk_out * blk_stride * 128);
+  const int dst_base = blk_out * 128;
+  const int n_rows   = is_tail ? rem : 128;
+
+  pdl_wait();
+
+  float xm[8];
+  if constexpr (SUB_XM) {
+    uint4 v = ld_global_ordered_u32x4(&reinterpret_cast<const uint4*>(x_mean + size_t(bh) * 128)[col_vec]);
+    const __nv_bfloat162* b = reinterpret_cast<const __nv_bfloat162*>(&v);
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      float2 f = bf16x2_to_f32x2_fast(b[k]);
+      xm[2 * k + 0] = f.x; xm[2 * k + 1] = f.y;
+    }
+  }
+
+  const uint4* X_src = reinterpret_cast<const uint4*>(X_in + (size_t(bh) * N + size_t(src_base)) * 128);
+  uint4*       X_dst = reinterpret_cast<uint4*>(xs_out + (size_t(bh) * N_sub + size_t(dst_base)) * 128);
+
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    int r = row_grp * 8 + i;
+    if (!is_tail || r < n_rows) {
+      uint4 xv = X_src[r * 16 + col_vec];
+      if constexpr (SUB_XM) {
+        uint4 xout;
+        const __nv_bfloat162* ib = reinterpret_cast<const __nv_bfloat162*>(&xv);
+        __nv_bfloat162* ob       = reinterpret_cast<__nv_bfloat162*>(&xout);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          float2 f = __bfloat1622float2(ib[k]);
+          ob[k] = __floats2bfloat162_rn(f.x - xm[2 * k + 0], f.y - xm[2 * k + 1]);
+        }
+        X_dst[r * 16 + col_vec] = xout;
+      } else {
+        X_dst[r * 16 + col_vec] = xv;
+      }
+    }
+  }
+  pdl_trigger();
+}
+
+template <bool HAS_Q, bool HAS_V, bool SUB_QM, bool SUB_KM>
 __global__ void basis_subsample_qkv_kernel(
     const __nv_bfloat16* __restrict__ Q_in,
     const __nv_bfloat16* __restrict__ K_in,
@@ -39,7 +100,7 @@ __global__ void basis_subsample_qkv_kernel(
   pdl_wait();
 
   float qm[8], km[8];
-  if constexpr (SUB_QM) {
+  if constexpr (HAS_Q && SUB_QM) {
     uint4 v = ld_global_ordered_u32x4(&reinterpret_cast<const uint4*>(q_mean + size_t(bh) * 128)[col_vec]);
     const __nv_bfloat162* b = reinterpret_cast<const __nv_bfloat162*>(&v);
     #pragma unroll
@@ -58,28 +119,30 @@ __global__ void basis_subsample_qkv_kernel(
     }
   }
 
-  const uint4* Q_src = reinterpret_cast<const uint4*>(Q_in + (size_t(bh) * N + size_t(src_base)) * 128);
+  const uint4* Q_src = HAS_Q ? reinterpret_cast<const uint4*>(Q_in + (size_t(bh) * N + size_t(src_base)) * 128) : nullptr;
   const uint4* K_src = reinterpret_cast<const uint4*>(K_in + (size_t(bh) * N + size_t(src_base)) * 128);
-  uint4*       Q_dst = reinterpret_cast<uint4*>(qs_out + (size_t(bh) * N_sub + size_t(dst_base)) * 128);
+  uint4*       Q_dst = HAS_Q ? reinterpret_cast<uint4*>(qs_out + (size_t(bh) * N_sub + size_t(dst_base)) * 128) : nullptr;
   uint4*       K_dst = reinterpret_cast<uint4*>(ks_out + (size_t(bh) * N_sub + size_t(dst_base)) * 128);
 
   #pragma unroll
   for (int i = 0; i < 8; ++i) {
     int r = row_grp * 8 + i;
     if (!is_tail || r < n_rows) {
-      uint4 qv = Q_src[r * 16 + col_vec];
-      if constexpr (SUB_QM) {
-        uint4 qout;
-        const __nv_bfloat162* ib = reinterpret_cast<const __nv_bfloat162*>(&qv);
-        __nv_bfloat162* ob       = reinterpret_cast<__nv_bfloat162*>(&qout);
-        #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-          float2 f = __bfloat1622float2(ib[k]);
-          ob[k] = __floats2bfloat162_rn(f.x - qm[2 * k + 0], f.y - qm[2 * k + 1]);
+      if constexpr (HAS_Q) {
+        uint4 qv = Q_src[r * 16 + col_vec];
+        if constexpr (SUB_QM) {
+          uint4 qout;
+          const __nv_bfloat162* ib = reinterpret_cast<const __nv_bfloat162*>(&qv);
+          __nv_bfloat162* ob       = reinterpret_cast<__nv_bfloat162*>(&qout);
+          #pragma unroll
+          for (int k = 0; k < 4; ++k) {
+            float2 f = __bfloat1622float2(ib[k]);
+            ob[k] = __floats2bfloat162_rn(f.x - qm[2 * k + 0], f.y - qm[2 * k + 1]);
+          }
+          Q_dst[r * 16 + col_vec] = qout;
+        } else {
+          Q_dst[r * 16 + col_vec] = qv;
         }
-        Q_dst[r * 16 + col_vec] = qout;
-      } else {
-        Q_dst[r * 16 + col_vec] = qv;
       }
       uint4 kv = K_src[r * 16 + col_vec];
       if constexpr (SUB_KM) {
@@ -1672,7 +1735,7 @@ void launch_basis_subsample_qkv(
   const bool sub_km = (k_mean != nullptr);
 #define LAUNCH_BSUB(HV, SQ, SK) \
   launch_kernel_pdl( \
-      basis_subsample_qkv_kernel<HV, SQ, SK>, grid, block, 0, stream, \
+      basis_subsample_qkv_kernel<true, HV, SQ, SK>, grid, block, 0, stream, \
       reinterpret_cast<const __nv_bfloat16*>(Q_in), \
       reinterpret_cast<const __nv_bfloat16*>(K_in), \
       reinterpret_cast<const __nv_bfloat16*>(V_in), \
@@ -1701,6 +1764,64 @@ void launch_basis_subsample_qkv(
     }
   }
 #undef LAUNCH_BSUB
+}
+
+void launch_basis_subsample_single(
+    const void* X_in, const void* x_mean,
+    void* xs_out,
+    int BH, int N, int n_blks, int blk_stride, int n_sel_blks, int rem, int N_sub,
+    cudaStream_t stream) {
+  int n_out_blks = n_sel_blks + (rem > 0 ? 1 : 0);
+  dim3 grid(n_out_blks, BH);
+  dim3 block(256);
+  if (x_mean != nullptr) {
+    launch_kernel_pdl(
+        basis_subsample_single_kernel<true>, grid, block, 0, stream,
+        reinterpret_cast<const __nv_bfloat16*>(X_in),
+        reinterpret_cast<const __nv_bfloat16*>(x_mean),
+        reinterpret_cast<__nv_bfloat16*>(xs_out),
+        N, n_blks, blk_stride, n_sel_blks, rem, N_sub);
+  } else {
+    launch_kernel_pdl(
+        basis_subsample_single_kernel<false>, grid, block, 0, stream,
+        reinterpret_cast<const __nv_bfloat16*>(X_in),
+        static_cast<const __nv_bfloat16*>(nullptr),
+        reinterpret_cast<__nv_bfloat16*>(xs_out),
+        N, n_blks, blk_stride, n_sel_blks, rem, N_sub);
+  }
+}
+
+void launch_basis_subsample_kv(
+    const void* K_in, const void* V_in, const void* k_mean,
+    void* ks_out, void* vs_out, float* vn_out,
+    int BH, int N, int n_blks, int blk_stride, int n_sel_blks, int rem, int N_sub,
+    cudaStream_t stream) {
+  int n_out_blks = n_sel_blks + (rem > 0 ? 1 : 0);
+  dim3 grid(n_out_blks, BH);
+  dim3 block(256);
+  const bool has_v  = (V_in != nullptr);
+  const bool sub_km = (k_mean != nullptr);
+#define LAUNCH_BSUB_KV(HV, SK) \
+  launch_kernel_pdl( \
+      basis_subsample_qkv_kernel<false, HV, false, SK>, grid, block, 0, stream, \
+      static_cast<const __nv_bfloat16*>(nullptr), \
+      reinterpret_cast<const __nv_bfloat16*>(K_in), \
+      reinterpret_cast<const __nv_bfloat16*>(V_in), \
+      static_cast<const __nv_bfloat16*>(nullptr), \
+      reinterpret_cast<const __nv_bfloat16*>(k_mean), \
+      static_cast<__nv_bfloat16*>(nullptr), \
+      reinterpret_cast<__nv_bfloat16*>(ks_out), \
+      reinterpret_cast<__nv_bfloat16*>(vs_out), \
+      vn_out, N, n_blks, blk_stride, n_sel_blks, rem, N_sub)
+
+  if (has_v) {
+    if (sub_km) LAUNCH_BSUB_KV(true, true);
+    else        LAUNCH_BSUB_KV(true, false);
+  } else {
+    if (sub_km) LAUNCH_BSUB_KV(false, true);
+    else        LAUNCH_BSUB_KV(false, false);
+  }
+#undef LAUNCH_BSUB_KV
 }
 
 }  // namespace subfold

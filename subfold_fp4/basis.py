@@ -138,34 +138,55 @@ def _fast_batched_subspace_split(S: torch.Tensor, n_iter: int = 3) -> Tuple[torc
         return U_perp, U32
 
 
-def _subsample_qkv_pytorch(
-    Q_in: torch.Tensor,
+def _subsample_single_pytorch(
+    X_in: torch.Tensor,
+    x_mean: Optional[torch.Tensor],
+    n_subsample: int,
+    n_blks: int,
+    rem: int,
+) -> torch.Tensor:
+    """PyTorch fallback for block-strided single-tensor subsampling and optional mean subtraction."""
+    BH, N, D = X_in.shape
+    if n_subsample > 0 and N > n_subsample and n_blks > 0:
+        keep_blks = max(1, min(n_blks, n_subsample // 128))
+        blk_stride = max(1, n_blks // keep_blks)
+        x_view = X_in[:, : n_blks * 128, :].view(BH, n_blks, 128, D)[:, ::blk_stride, :, :]
+        n_sel_blks = x_view.shape[1]
+        n_blk_tok = n_sel_blks * 128
+        if rem > 0:
+            xs = torch.empty((BH, n_blk_tok + rem, D), device=X_in.device, dtype=X_in.dtype)
+            xs[:, :n_blk_tok, :].view(BH, n_sel_blks, 128, D).copy_(x_view)
+            xs[:, n_blk_tok:, :].copy_(X_in[:, n_blks * 128 :, :])
+        else:
+            xs = x_view.reshape(BH, n_blk_tok, D)
+    else:
+        xs = X_in
+    if x_mean is not None:
+        xs = xs - x_mean
+    return xs
+
+
+def _subsample_kv_pytorch(
     K_in: torch.Tensor,
     V_in: Optional[torch.Tensor],
-    q_mean: Optional[torch.Tensor],
     k_mean: Optional[torch.Tensor],
     n_subsample: int,
     n_blks: int,
     rem: int,
-) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-    """PyTorch fallback for block-strided Q/K/V subsampling, mean subtraction, and V centering."""
-    BH, N, D = Q_in.shape
+) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """PyTorch fallback for block-strided K/V subsampling, K mean subtraction, and Block-128 V centering."""
+    BH, N, D = K_in.shape
     if n_subsample > 0 and N > n_subsample and n_blks > 0:
         keep_blks = max(1, min(n_blks, n_subsample // 128))
         blk_stride = max(1, n_blks // keep_blks)
-        q_view = Q_in[:, : n_blks * 128, :].view(BH, n_blks, 128, D)[:, ::blk_stride, :, :]
         k_view = K_in[:, : n_blks * 128, :].view(BH, n_blks, 128, D)[:, ::blk_stride, :, :]
-        n_sel_blks = q_view.shape[1]
+        n_sel_blks = k_view.shape[1]
         n_blk_tok = n_sel_blks * 128
         if rem > 0:
-            qs = torch.empty((BH, n_blk_tok + rem, D), device=Q_in.device, dtype=Q_in.dtype)
-            qs[:, :n_blk_tok, :].view(BH, n_sel_blks, 128, D).copy_(q_view)
-            qs[:, n_blk_tok:, :].copy_(Q_in[:, n_blks * 128 :, :])
             ks = torch.empty((BH, n_blk_tok + rem, D), device=K_in.device, dtype=K_in.dtype)
             ks[:, :n_blk_tok, :].view(BH, n_sel_blks, 128, D).copy_(k_view)
             ks[:, n_blk_tok:, :].copy_(K_in[:, n_blks * 128 :, :])
         else:
-            qs = q_view.reshape(BH, n_blk_tok, D)
             ks = k_view.reshape(BH, n_blk_tok, D)
         if V_in is not None:
             v_blks = V_in[:, : n_blks * 128, :].view(BH, n_blks, 128, D)[:, ::blk_stride, :, :]
@@ -183,7 +204,7 @@ def _subsample_qkv_pytorch(
         else:
             vs = None
     else:
-        qs, ks = Q_in, K_in
+        ks = K_in
         if V_in is not None and n_blks > 0:
             v_blks = V_in[:, : n_blks * 128, :].view(BH, n_blks, 128, D)
             n_blk_tok = n_blks * 128
@@ -201,11 +222,41 @@ def _subsample_qkv_pytorch(
         else:
             vs = (V_in - V_in.mean(dim=1, keepdim=True)) if V_in is not None else None
 
-    if q_mean is not None:
-        qs = qs - q_mean
     if k_mean is not None:
         ks = ks - k_mean
+    return ks, vs
+
+
+def _subsample_qkv_pytorch(
+    Q_in: torch.Tensor,
+    K_in: torch.Tensor,
+    V_in: Optional[torch.Tensor],
+    q_mean: Optional[torch.Tensor],
+    k_mean: Optional[torch.Tensor],
+    n_subsample: int,
+    n_blks_q: int,
+    rem_q: int,
+    n_blks_k: int,
+    rem_k: int,
+) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    """PyTorch fallback for block-strided Q/K/V subsampling, mean subtraction, and V centering."""
+    qs = _subsample_single_pytorch(Q_in, q_mean, n_subsample, n_blks_q, rem_q)
+    ks, vs = _subsample_kv_pytorch(K_in, V_in, k_mean, n_subsample, n_blks_k, rem_k)
     return qs, ks, vs
+
+
+def _subsample_block_params(N: int, n_subsample: int) -> Tuple[int, int, int, int]:
+    """Compute (n_blks, rem, blk_stride, n_sel_blks) preserving block 0 and any partial tail."""
+    n_blks = N // 128
+    rem = N - n_blks * 128
+    if n_subsample > 0 and N > n_subsample and n_blks > 0:
+        keep_blks = max(1, min(n_blks, n_subsample // 128))
+        blk_stride = max(1, n_blks // keep_blks)
+        n_sel_blks = (n_blks + blk_stride - 1) // blk_stride
+    else:
+        blk_stride = 1
+        n_sel_blks = n_blks
+    return n_blks, rem, blk_stride, n_sel_blks
 
 
 def compute_subfold_bases(
@@ -223,20 +274,23 @@ def compute_subfold_bases(
     """
     Compute fused orthogonal rotation matrices W_QK (and on-demand W_V) in BF16 ([BH, 128, 128]).
 
+    Supports both self-attention (N_q == N_k) and asymmetric attention (N_q != N_k).
     Subsamples up to `n_subsample` tokens while preserving block 0 and any partial tail block
     (e.g., MM-DiT text tokens), and selects V subspace folding dimension r_V in {0, 32} via
     the token-norm peak-to-median criterion (tokP2M > v_fold_threshold -> r_V=32; else r_V=0).
     """
     with torch.amp.autocast("cuda", enabled=False):
         if Q_in.ndim == 4:
-            B_, H_, N, D = Q_in.shape
+            B_, H_, N_q, D = Q_in.shape
+            N_k = K_in.shape[2]
             BH = B_ * H_
-            Q_in = Q_in.reshape(BH, N, D)
-            K_in = K_in.reshape(BH, N, D)
+            Q_in = Q_in.reshape(BH, N_q, D)
+            K_in = K_in.reshape(BH, N_k, D)
             if V_in is not None:
-                V_in = V_in.reshape(BH, N, D)
+                V_in = V_in.reshape(BH, N_k, D)
         else:
-            BH, N, D = Q_in.shape
+            BH, N_q, D = Q_in.shape
+            N_k = K_in.shape[1]
 
         ext_fast = get_ext() if (Q_in.is_cuda and D == 128 and Q_in.dtype == torch.bfloat16) else None
         use_fast_mean = (ext_fast is not None) and hasattr(ext_fast, "fast_mean_dim1_bf16")
@@ -258,43 +312,60 @@ def compute_subfold_bases(
             k_mean = None
 
         # Always preserve block 0 (leading sink/text) and any partial tail block.
-        n_blks = N // 128
-        rem = N - n_blks * 128
+        n_blks_q, rem_q, blk_stride_q, n_sel_blks_q = _subsample_block_params(N_q, n_subsample)
+        n_blks_k, rem_k, blk_stride_k, n_sel_blks_k = _subsample_block_params(N_k, n_subsample)
         vn = None
         vmed = None
-        use_fused_sub = (
-            Q_in.is_cuda
-            and D == 128
-            and n_blks > 0
+        ext = get_ext() if (Q_in.is_cuda and D == 128) else None
+        is_bf16_cuda = (
+            (ext is not None)
             and Q_in.dtype == torch.bfloat16
             and K_in.dtype == torch.bfloat16
             and (V_in is None or V_in.dtype == torch.bfloat16)
-            and hasattr(get_ext(), "basis_subsample_qkv")
         )
-        if use_fused_sub:
-            ext = get_ext()
-            if n_subsample > 0 and N > n_subsample:
-                keep_blks = max(1, min(n_blks, n_subsample // 128))
-                blk_stride = max(1, n_blks // keep_blks)
-                n_sel_blks = (n_blks + blk_stride - 1) // blk_stride
-            else:
-                blk_stride = 1
-                n_sel_blks = n_blks
+        if N_q == N_k and is_bf16_cuda and n_blks_k > 0 and hasattr(ext, "basis_subsample_qkv"):
             qs, ks, vs, vn = ext.basis_subsample_qkv(
                 Q_in.contiguous(),
                 K_in.contiguous(),
                 V_in.contiguous() if V_in is not None else None,
                 q_mean.squeeze(1).contiguous() if q_mean is not None else None,
                 k_mean.squeeze(1).contiguous() if k_mean is not None else None,
-                n_blks,
-                blk_stride,
-                n_sel_blks,
-                rem,
+                n_blks_k,
+                blk_stride_k,
+                n_sel_blks_k,
+                rem_k,
             )
-        else:
-            qs, ks, vs = _subsample_qkv_pytorch(Q_in, K_in, V_in, q_mean, k_mean, n_subsample, n_blks, rem)
+        elif N_q != N_k and is_bf16_cuda:
+            if n_blks_q > 0 and hasattr(ext, "basis_subsample_single"):
+                qs = ext.basis_subsample_single(
+                    Q_in.contiguous(),
+                    q_mean.squeeze(1).contiguous() if q_mean is not None else None,
+                    n_blks_q,
+                    blk_stride_q,
+                    n_sel_blks_q,
+                    rem_q,
+                )
+            else:
+                qs = _subsample_single_pytorch(Q_in, q_mean, n_subsample, n_blks_q, rem_q)
 
-        ext_b = get_ext() if (qs.is_cuda and D == 128) else None
+            if n_blks_k > 0 and hasattr(ext, "basis_subsample_kv"):
+                ks, vs, vn = ext.basis_subsample_kv(
+                    K_in.contiguous(),
+                    V_in.contiguous() if V_in is not None else None,
+                    k_mean.squeeze(1).contiguous() if k_mean is not None else None,
+                    n_blks_k,
+                    blk_stride_k,
+                    n_sel_blks_k,
+                    rem_k,
+                )
+            else:
+                ks, vs = _subsample_kv_pytorch(K_in, V_in, k_mean, n_subsample, n_blks_k, rem_k)
+        else:
+            qs, ks, vs = _subsample_qkv_pytorch(
+                Q_in, K_in, V_in, q_mean, k_mean, n_subsample, n_blks_q, rem_q, n_blks_k, rem_k
+            )
+
+        ext_b = ext if (qs.is_cuda and D == 128) else None
         use_fused_cov = (
             (ext_b is not None)
             and hasattr(ext_b, "fused_basis_from_cov")
@@ -308,9 +379,12 @@ def compute_subfold_bases(
         use_fast_scale = (
             value_weighted_k
             and (vs is not None)
-            and use_fused_sub
+            and (vn is not None)
+            and (ext is not None)
             and hasattr(ext, "scale_ks_by_vn_inplace")
             and ks.dtype == torch.bfloat16
+            and ks.is_cuda
+            and ks.is_contiguous()
         )
         if vs is not None and (value_weighted_k or compute_v_basis == "auto"):
             if vn is None:

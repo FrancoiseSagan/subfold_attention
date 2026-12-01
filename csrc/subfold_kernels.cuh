@@ -11,7 +11,7 @@ namespace subfold {
 void launch_compute_s_glob_3(
     const void* Q_rot, const void* K_rot, const void* V_rot,
     float* s_q, float* s_k, float* s_v,
-    int BH, int N, cudaStream_t stream);
+    int BH, int N_q, int N_k, cudaStream_t stream);
 
 void launch_single_sglob_amax_only(
     const void* X_rot, float* amax_out, int BH, int N, int N_valid, cudaStream_t stream);
@@ -33,7 +33,7 @@ void launch_qk_smooth_stats(
 void launch_qk_global_smooth_bk(
     const void* Q_rot, const void* K_rot,
     float* s_q, float* s_k, float* q_mean_rot, float* k_mean_rot, void* b_k,
-    int BH, int N_stride, int N_pad, int N_valid, cudaStream_t stream);
+    int BH, int N_q_stride, int N_q_valid, int N_k_stride, int N_k_pad, int N_k_valid, cudaStream_t stream);
 
 void launch_block128_center(
     const void* X, void* X_c, void* X_bar, int BH, int N, cudaStream_t stream);
@@ -108,6 +108,18 @@ void launch_basis_subsample_qkv(
     int BH, int N, int n_blks, int blk_stride, int n_sel_blks, int rem, int N_sub,
     cudaStream_t stream);
 
+void launch_basis_subsample_single(
+    const void* X_in, const void* x_mean,
+    void* xs_out,
+    int BH, int N, int n_blks, int blk_stride, int n_sel_blks, int rem, int N_sub,
+    cudaStream_t stream);
+
+void launch_basis_subsample_kv(
+    const void* K_in, const void* V_in, const void* k_mean,
+    void* ks_out, void* vs_out, float* vn_out,
+    int BH, int N, int n_blks, int blk_stride, int n_sel_blks, int rem, int N_sub,
+    cudaStream_t stream);
+
 void launch_batched_cholesky_trsm(
     const float* G, const float* Y, float* out, int32_t* bad_flag,
     int M, int K, float eps_rel, float eps_abs, cudaStream_t stream);
@@ -146,7 +158,9 @@ void launch_subfold_attn_sm120(
     const void* dS_q_bf16, const void* dS_k_bf16, const float* mu_tilde,
     const float* s_q_glob, const float* s_k_glob, const float* s_v_glob,
     void* O_128,
-    int BH, int N, int N_valid, int N_bf16_stride, float inv_sqrt_d, float peel_delta,
+    int BH, int N_q_pad, int N_q_valid, int N_q_out_stride,
+    int N_k_pad, int N_k_valid, int N_k_bf16_stride,
+    float inv_sqrt_d, float peel_delta,
     int bias_mode, bool peel_enabled, bool bf16_peel_read, bool use_4over6_p, bool v_fold,
     cudaStream_t stream);
 

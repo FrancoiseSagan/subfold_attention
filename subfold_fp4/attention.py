@@ -80,7 +80,8 @@ def _run_zero_pad_fast_path(
     k3: torch.Tensor,
     v3: torch.Tensor,
     *,
-    N_orig: int,
+    N_q: int,
+    N_k: int,
     inv_sqrt_d: float,
     peel_enabled: bool,
     peel_delta: float,
@@ -94,7 +95,7 @@ def _run_zero_pad_fast_path(
     update_cache: bool,
     offline_v: bool,
 ) -> torch.Tensor:
-    """Zero-pad fast path avoiding F.pad input copies and output slice copies."""
+    """Zero-pad fast path avoiding F.pad input copies and output slice copies (supports N_q != N_k)."""
     BH, _, D = q3.shape
     req_v_fold: Union[bool, str] = True if use_q_smooth else v_fold
     W_qk, W_v, eff_v_fold = _resolve_fast_path_bases(
@@ -112,14 +113,14 @@ def _run_zero_pad_fast_path(
     if use_q_smooth:
         Q_rot = torch.bmm(q3, W_qk).contiguous()
         K_rot = torch.bmm(k3, W_qk).contiguous()
-        s_q_glob, s_k_glob, q_mean_rot, k_mean_rot, b_k = ext.qk_global_smooth_bk(Q_rot, K_rot, N_orig)
-        Q_fp4, Q_sf = ext.pack_qk_192(Q_rot, s_q_glob, True, use_4over6_qkv, q_mean_rot, N_orig)
+        s_q_glob, s_k_glob, q_mean_rot, k_mean_rot, b_k = ext.qk_global_smooth_bk(Q_rot, K_rot, N_k, N_q)
+        Q_fp4, Q_sf = ext.pack_qk_192(Q_rot, s_q_glob, True, use_4over6_qkv, q_mean_rot, N_q)
         del Q_rot
-        K_fp4, K_sf = ext.pack_qk_192(K_rot, s_k_glob, False, use_4over6_qkv, k_mean_rot, N_orig)
+        K_fp4, K_sf = ext.pack_qk_192(K_rot, s_k_glob, False, use_4over6_qkv, k_mean_rot, N_k)
         del K_rot
         V_rot = v3 if offline_v else torch.bmm(v3, W_v).contiguous()
-        mu_tilde, s_v_glob = ext.v_block128_mu_sglob(V_rot, N_orig)
-        V_fp4_t, V_sf_t = ext.pack_v_160_transposed(V_rot, s_v_glob, use_4over6_qkv, mu_tilde, N_orig, True)
+        mu_tilde, s_v_glob = ext.v_block128_mu_sglob(V_rot, N_k)
+        V_fp4_t, V_sf_t = ext.pack_v_160_transposed(V_rot, s_v_glob, use_4over6_qkv, mu_tilde, N_k, True)
         O_128 = ext.subfold_attn_sm120(
             Q_fp4, Q_sf, K_fp4, K_sf, V_fp4_t, V_sf_t,
             V_rot if bf16_peel_read else None,
@@ -127,7 +128,7 @@ def _run_zero_pad_fast_path(
             s_q_glob, s_k_glob, s_v_glob,
             inv_sqrt_d, float(peel_delta),
             peel_enabled, bf16_peel_read, use_4over6_p,
-            N_orig, True,
+            N_k, True, N_q,
         )
     else:
         # L2-resident head-chunked Q -> K -> V rotate, stats, and NVFP4 pack pipeline.
@@ -149,11 +150,11 @@ def _run_zero_pad_fast_path(
             s_q_glob, s_k_glob, s_v_glob,
             inv_sqrt_d, float(peel_delta),
             peel_enabled, bf16_peel_read, use_4over6_p,
-            N_orig, eff_v_fold,
+            N_k, eff_v_fold, N_q,
         )
 
     if eff_v_fold and (not offline_v):
-        if hasattr(ext, "bmm_rot128_wt") and O_128.is_cuda and D == 128 and (BH * N_orig <= 524288):
+        if hasattr(ext, "bmm_rot128_wt") and O_128.is_cuda and D == 128 and (BH * N_q <= 524288):
             return ext.bmm_rot128_wt(O_128, W_v)
         return torch.bmm(O_128, W_v.transpose(1, 2))
     return O_128
@@ -165,8 +166,8 @@ def _run_bicenter_bias_path(
     k3: torch.Tensor,
     v3: torch.Tensor,
     *,
-    N_orig: int,
-    pad_len: int,
+    N_q: int,
+    N_k: int,
     inv_sqrt_d: float,
     peel_enabled: bool,
     peel_delta: float,
@@ -179,26 +180,29 @@ def _run_bicenter_bias_path(
     offline_v: bool,
 ) -> torch.Tensor:
     """High-precision path with full Block-128 bi-centering (Q, K, V) and 2D bias terms."""
-    if pad_len > 0:
-        q3 = F.pad(q3, (0, 0, 0, pad_len), value=0.0).contiguous()
-        k3 = F.pad(k3, (0, 0, 0, pad_len), value=0.0).contiguous()
-        v3 = F.pad(v3, (0, 0, 0, pad_len), value=0.0).contiguous()
+    pad_q = (128 - (N_q % 128)) % 128
+    pad_k = (128 - (N_k % 128)) % 128
+    if pad_q > 0:
+        q3 = F.pad(q3, (0, 0, 0, pad_q), value=0.0).contiguous()
+    if pad_k > 0:
+        k3 = F.pad(k3, (0, 0, 0, pad_k), value=0.0).contiguous()
+        v3 = F.pad(v3, (0, 0, 0, pad_k), value=0.0).contiguous()
     Q_c, Q_bar = ext.block128_center(q3)
     K_c, K_bar = ext.block128_center(k3)
     V_c, mu_b = ext.block128_center(v3)
 
     dS_q = torch.bmm(Q_bar, K_c.transpose(1, 2))
-    if pad_len > 0:
-        dS_q[:, :, N_orig:] = -1e4
+    if pad_k > 0:
+        dS_q[:, :, N_k:] = -1e4
     dS_k = torch.bmm(K_bar, q3.transpose(1, 2))
 
     if cache is not None and (not update_cache) and (cache.W_qk is not None) and (cache.W_v is not None):
         W_qk, W_v = cache.W_qk, cache.W_v
     else:
         W_qk, W_v = compute_subfold_bases(
-            Q_c[:, :N_orig, :],
-            K_c[:, :N_orig, :],
-            V_c[:, :N_orig, :],
+            Q_c[:, :N_q, :],
+            K_c[:, :N_k, :],
+            V_c[:, :N_k, :],
             basis_mode=basis_mode,
             compute_v_basis=True,
         )
@@ -215,9 +219,9 @@ def _run_bicenter_bias_path(
         mu_tilde = torch.bmm(mu_b, W_v).float().contiguous()
 
     s_q_glob, s_k_glob, s_v_glob = ext.compute_s_glob_3(Q_rot, K_rot, V_rot)
-    Q_fp4, Q_sf = ext.pack_qk_192(Q_rot, s_q_glob, True, use_4over6_qkv, None, N_orig)
-    K_fp4, K_sf = ext.pack_qk_192(K_rot, s_k_glob, False, use_4over6_qkv, None, N_orig)
-    V_fp4_t, V_sf_t = ext.pack_v_160_transposed(V_rot, s_v_glob, use_4over6_qkv, None, N_orig, True)
+    Q_fp4, Q_sf = ext.pack_qk_192(Q_rot, s_q_glob, True, use_4over6_qkv, None, N_q)
+    K_fp4, K_sf = ext.pack_qk_192(K_rot, s_k_glob, False, use_4over6_qkv, None, N_k)
+    V_fp4_t, V_sf_t = ext.pack_v_160_transposed(V_rot, s_v_glob, use_4over6_qkv, None, N_k, True)
 
     O_128 = ext.subfold_attn_sm120(
         Q_fp4, Q_sf, K_fp4, K_sf, V_fp4_t, V_sf_t,
@@ -226,12 +230,10 @@ def _run_bicenter_bias_path(
         s_q_glob, s_k_glob, s_v_glob,
         inv_sqrt_d, float(peel_delta),
         peel_enabled, bf16_peel_read, use_4over6_p,
-        N_orig, True,
+        N_k, True, N_q,
     )
 
     O_out = O_128 if offline_v else torch.bmm(O_128, W_v.transpose(1, 2))
-    if pad_len > 0:
-        O_out = O_out[:, :N_orig, :].contiguous()
     return O_out
 
 
@@ -254,8 +256,9 @@ def subfold_fp4_attention(
     offline_v: bool = False,
 ) -> torch.Tensor:
     """
-    Execute fused SM120 SubFold-FP4 attention on Q, K, V in [B, H, N, 128] (BF16).
+    Execute fused SM120 SubFold-FP4 attention on Q in [B, H, N_q, 128] and K, V in [B, H, N_k, 128] (BF16).
 
+    Supports arbitrary sequence lengths including N_q != N_k (both N_q < N_k and N_q > N_k).
     Default algorithm:
       - QK: 192-dim dual-NVFP4 channel-axis subspace folding (r_QK = 32) + Global-K-Smooth.
       - V:  Zero-write Block-128 centering + on-demand token-axis subspace folding (v_fold="auto"):
@@ -264,20 +267,27 @@ def subfold_fp4_attention(
       - P:  Single-pass online margin peak peeling with direct BF16 V read + sink/diagonal tile order.
     """
     ext = get_ext()
-    assert Q.dim() == 4 and Q.shape[-1] == 128, "Expected [B, H, N, 128]"
-    B, H, N_orig, D = Q.shape
+    assert Q.dim() == 4 and K.dim() == 4 and V.dim() == 4 and Q.shape[-1] == 128, (
+        "Expected Q [B, H, N_q, 128] and K, V [B, H, N_k, 128]"
+    )
+    assert K.shape == V.shape and Q.shape[:2] == K.shape[:2] and K.shape[-1] == 128, (
+        f"Shape mismatch: Q={tuple(Q.shape)}, K={tuple(K.shape)}, V={tuple(V.shape)}"
+    )
+    B, H, N_q, D = Q.shape
+    N_k = K.shape[2]
+    assert N_q > 0 and N_k > 0, f"Sequence lengths must be positive: N_q={N_q}, N_k={N_k}"
     BH = B * H
-    pad_len = (128 - (N_orig % 128)) % 128
     inv_sqrt_d = 1.0 / math.sqrt(D)
 
-    q3 = Q.to(torch.bfloat16).contiguous().view(BH, N_orig, D)
-    k3 = K.to(torch.bfloat16).contiguous().view(BH, N_orig, D)
-    v3 = V.to(torch.bfloat16).contiguous().view(BH, N_orig, D)
+    q3 = Q.to(torch.bfloat16).contiguous().view(BH, N_q, D)
+    k3 = K.to(torch.bfloat16).contiguous().view(BH, N_k, D)
+    v3 = V.to(torch.bfloat16).contiguous().view(BH, N_k, D)
 
     if not use_bias:
         O_out = _run_zero_pad_fast_path(
             ext, q3, k3, v3,
-            N_orig=N_orig,
+            N_q=N_q,
+            N_k=N_k,
             inv_sqrt_d=inv_sqrt_d,
             peel_enabled=peel_enabled,
             peel_delta=peel_delta,
@@ -294,8 +304,8 @@ def subfold_fp4_attention(
     else:
         O_out = _run_bicenter_bias_path(
             ext, q3, k3, v3,
-            N_orig=N_orig,
-            pad_len=pad_len,
+            N_q=N_q,
+            N_k=N_k,
             inv_sqrt_d=inv_sqrt_d,
             peel_enabled=peel_enabled,
             peel_delta=peel_delta,
@@ -307,7 +317,7 @@ def subfold_fp4_attention(
             update_cache=update_cache,
             offline_v=offline_v,
         )
-    return O_out.view(B, H, N_orig, D)
+    return O_out.view(B, H, N_q, D)
 
 
 __all__ = [

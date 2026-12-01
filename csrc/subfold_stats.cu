@@ -15,12 +15,14 @@ __global__ void compute_s_glob_3_amax_kernel(
     uint32_t* __restrict__ amax_q,
     uint32_t* __restrict__ amax_k,
     uint32_t* __restrict__ amax_v,
-    int num_u4_per_bh) {
+    int num_u4_q_per_bh,
+    int num_u4_k_per_bh) {
   int which = blockIdx.y;
   int bh    = blockIdx.x;
   int chunk = blockIdx.z;
   int nchunks = gridDim.z;
 
+  int num_u4_per_bh = (which == 0) ? num_u4_q_per_bh : num_u4_k_per_bh;
   const uint4* ptr = (which == 0 ? Q_rot : (which == 1 ? K_rot : V_rot)) + size_t(bh) * num_u4_per_bh;
   uint32_t* out    = (which == 0 ? amax_q : (which == 1 ? amax_k : amax_v));
 
@@ -404,8 +406,10 @@ __global__ void qk_means_kernel(
     const uint4* __restrict__ K_rot,
     float* __restrict__ q_mean_rot,
     float* __restrict__ k_mean_rot,
-    int N_stride,
-    int N_valid) {
+    int N_q_stride,
+    int N_q_valid,
+    int N_k_stride,
+    int N_k_valid) {
   int bh      = blockIdx.x;
   int chunk   = blockIdx.y;
   int nchunks = gridDim.y;
@@ -413,22 +417,30 @@ __global__ void qk_means_kernel(
   int col_vec = threadIdx.x & 15;
   int row_grp = threadIdx.x >> 4;
 
-  const uint4* Q_bh = Q_rot + size_t(bh) * N_stride * 16;
-  const uint4* K_bh = K_rot + size_t(bh) * N_stride * 16;
+  const uint4* Q_bh = Q_rot + size_t(bh) * N_q_stride * 16;
+  const uint4* K_bh = K_rot + size_t(bh) * N_k_stride * 16;
 
   float q_sum[8] = {0}, k_sum[8] = {0};
   int stride = nchunks * 16;
-  for (int r = chunk * 16 + row_grp; r < N_valid; r += stride) {
-    uint4 qv = Q_bh[size_t(r) * 16 + col_vec];
-    uint4 kv = K_bh[size_t(r) * 16 + col_vec];
-    const __nv_bfloat162* qb = reinterpret_cast<const __nv_bfloat162*>(&qv);
-    const __nv_bfloat162* kb = reinterpret_cast<const __nv_bfloat162*>(&kv);
-    #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-      float2 qf = __bfloat1622float2(qb[k]);
-      float2 kf = __bfloat1622float2(kb[k]);
-      q_sum[2 * k + 0] += qf.x; q_sum[2 * k + 1] += qf.y;
-      k_sum[2 * k + 0] += kf.x; k_sum[2 * k + 1] += kf.y;
+  int N_max = (N_q_valid > N_k_valid) ? N_q_valid : N_k_valid;
+  for (int r = chunk * 16 + row_grp; r < N_max; r += stride) {
+    if (r < N_q_valid) {
+      uint4 qv = Q_bh[size_t(r) * 16 + col_vec];
+      const __nv_bfloat162* qb = reinterpret_cast<const __nv_bfloat162*>(&qv);
+      #pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        float2 qf = __bfloat1622float2(qb[k]);
+        q_sum[2 * k + 0] += qf.x; q_sum[2 * k + 1] += qf.y;
+      }
+    }
+    if (r < N_k_valid) {
+      uint4 kv = K_bh[size_t(r) * 16 + col_vec];
+      const __nv_bfloat162* kb = reinterpret_cast<const __nv_bfloat162*>(&kv);
+      #pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        float2 kf = __bfloat1622float2(kb[k]);
+        k_sum[2 * k + 0] += kf.x; k_sum[2 * k + 1] += kf.y;
+      }
     }
   }
   #pragma unroll
@@ -448,7 +460,8 @@ __global__ void qk_means_kernel(
   }
   __syncthreads();
   if (row_grp == 0) {
-    float inv_n = 1.0f / float(N_valid > 0 ? N_valid : 1);
+    float inv_nq = 1.0f / float(N_q_valid > 0 ? N_q_valid : 1);
+    float inv_nk = 1.0f / float(N_k_valid > 0 ? N_k_valid : 1);
     float* qm_dst = q_mean_rot + size_t(bh) * 128;
     float* km_dst = k_mean_rot + size_t(bh) * 128;
     #pragma unroll
@@ -458,8 +471,8 @@ __global__ void qk_means_kernel(
                + (s_qsum[4][col] + s_qsum[5][col]) + (s_qsum[6][col] + s_qsum[7][col]);
       float ks = (s_ksum[0][col] + s_ksum[1][col]) + (s_ksum[2][col] + s_ksum[3][col])
                + (s_ksum[4][col] + s_ksum[5][col]) + (s_ksum[6][col] + s_ksum[7][col]);
-      atomicAdd(&qm_dst[col], qs * inv_n);
-      atomicAdd(&km_dst[col], ks * inv_n);
+      atomicAdd(&qm_dst[col], qs * inv_nq);
+      atomicAdd(&km_dst[col], ks * inv_nk);
     }
   }
 }
@@ -471,10 +484,12 @@ __global__ void qk_centered_sglob_and_bk_kernel(
     const float* __restrict__ k_mean_rot,
     uint32_t* __restrict__ amax_q,
     uint32_t* __restrict__ amax_k,
-    __nv_bfloat16* __restrict__ b_k,  // [BH, N_pad] BF16 (only 1 MiB @ 32K!)
-    int N_stride,
-    int N_pad,
-    int N_valid) {
+    __nv_bfloat16* __restrict__ b_k,  // [BH, N_k_pad] BF16 (only 1 MiB @ 32K!)
+    int N_q_stride,
+    int N_q_valid,
+    int N_k_stride,
+    int N_k_pad,
+    int N_k_valid) {
   int bh      = blockIdx.x;
   int chunk   = blockIdx.y;
   int nchunks = gridDim.y;
@@ -489,38 +504,44 @@ __global__ void qk_centered_sglob_and_bk_kernel(
   float qm[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
   float km[8] = {k0.x, k0.y, k0.z, k0.w, k1.x, k1.y, k1.z, k1.w};
 
-  const uint4* Q_bh = Q_rot + size_t(bh) * N_stride * 16;
-  const uint4* K_bh = K_rot + size_t(bh) * N_stride * 16;
-  __nv_bfloat16* bk_bh = b_k + size_t(bh) * N_pad;
+  const uint4* Q_bh = Q_rot + size_t(bh) * N_q_stride * 16;
+  const uint4* K_bh = K_rot + size_t(bh) * N_k_stride * 16;
+  __nv_bfloat16* bk_bh = b_k + size_t(bh) * N_k_pad;
 
   float qa = 0.0f, ka = 0.0f;
   int stride = nchunks * 16;
-  for (int r = chunk * 16 + row_grp; r < N_pad; r += stride) {
-    float dot = 0.0f;
-    if (r < N_valid) {
+  int N_loop = (N_q_valid > N_k_pad) ? N_q_valid : N_k_pad;
+  for (int r = chunk * 16 + row_grp; r < N_loop; r += stride) {
+    if (r < N_q_valid) {
       uint4 qv = Q_bh[size_t(r) * 16 + col_vec];
-      uint4 kv = K_bh[size_t(r) * 16 + col_vec];
       const __nv_bfloat162* qb = reinterpret_cast<const __nv_bfloat162*>(&qv);
-      const __nv_bfloat162* kb = reinterpret_cast<const __nv_bfloat162*>(&kv);
       #pragma unroll
       for (int k = 0; k < 4; ++k) {
         float2 qf = __bfloat1622float2(qb[k]);
-        float2 kf = __bfloat1622float2(kb[k]);
         float qcx = qf.x - qm[2 * k + 0], qcy = qf.y - qm[2 * k + 1];
-        float kcx = kf.x - km[2 * k + 0], kcy = kf.y - km[2 * k + 1];
         qa = fmaxf(qa, fmaxf(fabsf(qcx), fabsf(qcy)));
+      }
+    }
+    float dot = 0.0f;
+    if (r < N_k_valid) {
+      uint4 kv = K_bh[size_t(r) * 16 + col_vec];
+      const __nv_bfloat162* kb = reinterpret_cast<const __nv_bfloat162*>(&kv);
+      #pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        float2 kf = __bfloat1622float2(kb[k]);
+        float kcx = kf.x - km[2 * k + 0], kcy = kf.y - km[2 * k + 1];
         ka = fmaxf(ka, fmaxf(fabsf(kcx), fabsf(kcy)));
         dot = fmaf(qm[2 * k + 0], kcx, dot);
         dot = fmaf(qm[2 * k + 1], kcy, dot);
       }
     }
-    // Unconditional warp-convergent 16-lane reduction (safe for arbitrary odd N_valid!)
+    // Unconditional warp-convergent 16-lane reduction (safe for arbitrary odd N_k_valid!)
     dot += __shfl_xor_sync(0xffffffff, dot, 1);
     dot += __shfl_xor_sync(0xffffffff, dot, 2);
     dot += __shfl_xor_sync(0xffffffff, dot, 4);
     dot += __shfl_xor_sync(0xffffffff, dot, 8);
-    if (col_vec == 0) {
-      bk_bh[r] = (r < N_valid) ? __float2bfloat16_rn(dot) : __float2bfloat16_rn(0.0f);
+    if (col_vec == 0 && r < N_k_pad) {
+      bk_bh[r] = (r < N_k_valid) ? __float2bfloat16_rn(dot) : __float2bfloat16_rn(0.0f);
     }
   }
   #pragma unroll
@@ -884,8 +905,9 @@ void launch_fast_mean_dim1_f32(
 void launch_compute_s_glob_3(
     const void* Q_rot, const void* K_rot, const void* V_rot,
     float* s_q, float* s_k, float* s_v,
-    int BH, int N, cudaStream_t stream) {
-  int num_u4_per_bh = (N * 128) / 8;
+    int BH, int N_q, int N_k, cudaStream_t stream) {
+  int num_u4_q_per_bh = (N_q * 128) / 8;
+  int num_u4_k_per_bh = (N_k * 128) / 8;
   int nchunks = (BH * 3 < 188) ? ((188 + BH * 3 - 1) / (BH * 3)) : 1;
   if (nchunks > 8) nchunks = 8;
   cudaMemsetAsync(s_q, 0, BH * sizeof(float), stream);
@@ -900,7 +922,7 @@ void launch_compute_s_glob_3(
       reinterpret_cast<uint32_t*>(s_q),
       reinterpret_cast<uint32_t*>(s_k),
       reinterpret_cast<uint32_t*>(s_v),
-      num_u4_per_bh);
+      num_u4_q_per_bh, num_u4_k_per_bh);
   finalize_s_glob_3_kernel<<<(BH + 255) / 256, 256, 0, stream>>>(s_q, s_k, s_v, BH);
 }
 
@@ -985,10 +1007,11 @@ void launch_qk_smooth_stats(
 void launch_qk_global_smooth_bk(
     const void* Q_rot, const void* K_rot,
     float* s_q, float* s_k, float* q_mean_rot, float* k_mean_rot, void* b_k,
-    int BH, int N_stride, int N_pad, int N_valid, cudaStream_t stream) {
+    int BH, int N_q_stride, int N_q_valid, int N_k_stride, int N_k_pad, int N_k_valid, cudaStream_t stream) {
+  int N_max = (N_q_valid > N_k_valid) ? N_q_valid : N_k_valid;
   int nchunks = (BH < 188) ? ((188 + BH - 1) / BH) : 1;
   if (nchunks > 16) nchunks = 16;
-  int max_chunks = (N_valid + 15) / 16;
+  int max_chunks = (N_max + 15) / 16;
   if (max_chunks < 1) max_chunks = 1;
   if (nchunks > max_chunks) nchunks = max_chunks;
 
@@ -1002,7 +1025,7 @@ void launch_qk_global_smooth_bk(
   qk_means_kernel<<<grid, block, 0, stream>>>(
       reinterpret_cast<const uint4*>(Q_rot),
       reinterpret_cast<const uint4*>(K_rot),
-      q_mean_rot, k_mean_rot, N_stride, N_valid);
+      q_mean_rot, k_mean_rot, N_q_stride, N_q_valid, N_k_stride, N_k_valid);
   qk_centered_sglob_and_bk_kernel<<<grid, block, 0, stream>>>(
       reinterpret_cast<const uint4*>(Q_rot),
       reinterpret_cast<const uint4*>(K_rot),
@@ -1010,7 +1033,7 @@ void launch_qk_global_smooth_bk(
       reinterpret_cast<uint32_t*>(s_q),
       reinterpret_cast<uint32_t*>(s_k),
       reinterpret_cast<__nv_bfloat16*>(b_k),
-      N_stride, N_pad, N_valid);
+      N_q_stride, N_q_valid, N_k_stride, N_k_pad, N_k_valid);
   finalize_s_glob_2_kernel<<<(BH + 255) / 256, 256, 0, stream>>>(s_q, s_k, BH);
 }
 

@@ -155,24 +155,27 @@ __device__ __forceinline__ int v15_phys_tile(int t, int q_tile, int T_full) {
 
 template <int BIAS_MODE, bool PEEL_ENABLED, bool BF16_PEEL_READ, bool DELTA_ZERO, bool USE_4OVER6_P, bool V_FOLD>
 __global__ void __launch_bounds__(384, 1) subfold_attn_sm120_ws_kernel(
-    const uint32_t* __restrict__ Q_fp4,          // [BH, N, 24] u32
-    const uint32_t* __restrict__ Q_sf,           // [BH, N, 3]  u32
-    const uint32_t* __restrict__ K_fp4,          // [BH, T, 3072] u32
-    const uint32_t* __restrict__ K_sf,           // [BH, T, 384]  u32
-    const uint32_t* __restrict__ V_fp4_t,        // [BH, T, 2560 or 2048] u32
-    const uint32_t* __restrict__ V_sf_t,         // [BH, T, 320 or 256]   u32
-    const __nv_bfloat16* __restrict__ V_rot_bf16,// [BH, N_bf16_stride, 128] BF16
-    const __nv_bfloat16* __restrict__ dS_q,      // [BH, N] if BIAS_MODE==1, [BH, T, N] if BIAS_MODE==2
-    const __nv_bfloat16* __restrict__ dS_k,      // [BH, T, N] if BIAS_MODE==2
-    const float* __restrict__ mu_tilde,          // [BH, T, 128] FP32
+    const uint32_t* __restrict__ Q_fp4,          // [BH, N_q_pad, 24] u32
+    const uint32_t* __restrict__ Q_sf,           // [BH, N_q_pad, 3]  u32
+    const uint32_t* __restrict__ K_fp4,          // [BH, T_k, 3072] u32
+    const uint32_t* __restrict__ K_sf,           // [BH, T_k, 384]  u32
+    const uint32_t* __restrict__ V_fp4_t,        // [BH, T_k, 2560 or 2048] u32
+    const uint32_t* __restrict__ V_sf_t,         // [BH, T_k, 320 or 256]   u32
+    const __nv_bfloat16* __restrict__ V_rot_bf16,// [BH, N_k_bf16_stride, 128] BF16
+    const __nv_bfloat16* __restrict__ dS_q,      // [BH, N_k_pad] if BIAS_MODE==1, [BH, T_q, N_k_pad] if BIAS_MODE==2
+    const __nv_bfloat16* __restrict__ dS_k,      // [BH, T_k, N_q_pad] if BIAS_MODE==2
+    const float* __restrict__ mu_tilde,          // [BH, T_k, 128] FP32
     const float* __restrict__ s_q_glob,          // [BH] f32
     const float* __restrict__ s_k_glob,          // [BH] f32
     const float* __restrict__ s_v_glob,          // [BH] f32
-    __nv_bfloat16* __restrict__ O_128,           // [BH, N_bf16_stride, 128] BF16
+    __nv_bfloat16* __restrict__ O_128,           // [BH, N_q_out_stride, 128] BF16
     int BH,
-    int N,
-    int N_valid,
-    int N_bf16_stride,
+    int N_q_pad,
+    int N_q_valid,
+    int N_q_out_stride,
+    int N_k_pad,
+    int N_k_valid,
+    int N_k_bf16_stride,
     float inv_sqrt_d,
     float peel_delta) {
 
@@ -199,9 +202,10 @@ __global__ void __launch_bounds__(384, 1) subfold_attn_sm120_ws_kernel(
   extern __shared__ uint8_t smem_raw[];
   SharedStorageWS<BIAS_MODE, V_FOLD>& smem = *reinterpret_cast<SharedStorageWS<BIAS_MODE, V_FOLD>*>(smem_raw);
 
-  const int T           = N >> 7;
-  const int T_full      = (N_valid < N) ? (T - 1) : T;
-  const int total_tiles = BH * T;
+  const int T_q         = N_q_pad >> 7;
+  const int T_k         = N_k_pad >> 7;
+  const int T_k_full    = (N_k_valid < N_k_pad) ? (T_k - 1) : T_k;
+  const int total_tiles = BH * T_q;
   const int tid_cta     = threadIdx.x;
   const int wg_id       = tid_cta >> 7;
 
@@ -229,24 +233,25 @@ __global__ void __launch_bounds__(384, 1) subfold_attn_sm120_ws_kernel(
       int k_stage = 0;
       uint32_t k_phase = 1;
       for (int tile_idx = blockIdx.x; tile_idx < total_tiles; tile_idx += gridDim.x) {
-        int bh     = tile_idx / T;
-        int q_tile = tile_idx - bh * T;
-        int q_base = q_tile * 128;
-        size_t bh_T = size_t(bh) * T;
+        int bh       = tile_idx / T_q;
+        int q_tile   = tile_idx - bh * T_q;
+        int q_base   = q_tile * 128;
+        size_t bh_Tk = size_t(bh) * T_k;
+        size_t bh_Tq = size_t(bh) * T_q;
 
-        for (int t = 0; t < T; ++t) {
-          int tp = v15_phys_tile<BIAS_MODE>(t, q_tile, T_full);
+        for (int t = 0; t < T_k; ++t) {
+          int tp = v15_phys_tile<BIAS_MODE>(t, q_tile, T_k_full);
           mbarrier_wait(&smem.mbar_k_empty[k_stage], k_phase);
           uint64_t* mk = &smem.mbar_k_full[k_stage];
           mbarrier_arrive_expect_tx(mk, TX_BYTES_K);
           KStage<BIAS_MODE>& ks = smem.k_stages[k_stage];
-          tma_load_1d(ks.k_fp4, K_fp4 + (bh_T + tp) * 3072, mk, 12288);
-          tma_load_1d(ks.k_sf,  K_sf  + (bh_T + tp) * 384,  mk, 1536);
+          tma_load_1d(ks.k_fp4, K_fp4 + (bh_Tk + tp) * 3072, mk, 12288);
+          tma_load_1d(ks.k_sf,  K_sf  + (bh_Tk + tp) * 384,  mk, 1536);
           if constexpr (BIAS_MODE == 1) {
-            tma_load_1d(ks.dsq, dS_q + size_t(bh) * N + size_t(tp) * 128, mk, 256);
+            tma_load_1d(ks.dsq, dS_q + size_t(bh) * N_k_pad + size_t(tp) * 128, mk, 256);
           } else if constexpr (BIAS_MODE == 2) {
-            tma_load_1d(ks.dsq, dS_q + (bh_T + q_tile) * N + size_t(tp) * 128, mk, 256);
-            tma_load_1d(ks.dsk, dS_k + (bh_T + tp) * N + q_base, mk, 256);
+            tma_load_1d(ks.dsq, dS_q + (bh_Tq + q_tile) * N_k_pad + size_t(tp) * 128, mk, 256);
+            tma_load_1d(ks.dsk, dS_k + (bh_Tk + tp) * N_q_pad + q_base, mk, 256);
           }
           if (++k_stage == kKStages) { k_stage = 0; k_phase ^= 1; }
         }
@@ -256,19 +261,19 @@ __global__ void __launch_bounds__(384, 1) subfold_attn_sm120_ws_kernel(
       int v_stage = 0;
       uint32_t v_phase = 1;
       for (int tile_idx = blockIdx.x; tile_idx < total_tiles; tile_idx += gridDim.x) {
-        int bh      = tile_idx / T;
-        int q_tile  = tile_idx - bh * T;
-        size_t bh_T = size_t(bh) * T;
+        int bh       = tile_idx / T_q;
+        int q_tile   = tile_idx - bh * T_q;
+        size_t bh_Tk = size_t(bh) * T_k;
 
-        for (int t = 0; t < T; ++t) {
-          int tp = v15_phys_tile<BIAS_MODE>(t, q_tile, T_full);
+        for (int t = 0; t < T_k; ++t) {
+          int tp = v15_phys_tile<BIAS_MODE>(t, q_tile, T_k_full);
           mbarrier_wait(&smem.mbar_v_empty[v_stage], v_phase);
           uint64_t* mv = &smem.mbar_v_full[v_stage];
           mbarrier_arrive_expect_tx(mv, TX_BYTES_V);
           VStage<V_FOLD>& vs = smem.v_stages[v_stage];
-          tma_load_1d(vs.v_fp4, V_fp4_t  + (bh_T + tp) * TILE_V_U32,   mv, TILE_V_BYTES);
-          tma_load_1d(vs.v_sf,  V_sf_t   + (bh_T + tp) * TILE_VSF_U32, mv, TILE_VSF_BYTES);
-          tma_load_1d(vs.mu,    mu_tilde + (bh_T + tp) * 128,          mv, 512);
+          tma_load_1d(vs.v_fp4, V_fp4_t  + (bh_Tk + tp) * TILE_V_U32,   mv, TILE_V_BYTES);
+          tma_load_1d(vs.v_sf,  V_sf_t   + (bh_Tk + tp) * TILE_VSF_U32, mv, TILE_VSF_BYTES);
+          tma_load_1d(vs.mu,    mu_tilde + (bh_Tk + tp) * 128,          mv, 512);
           if (++v_stage == kVStages) { v_stage = 0; v_phase ^= 1; }
         }
       }
@@ -300,8 +305,8 @@ __global__ void __launch_bounds__(384, 1) subfold_attn_sm120_ws_kernel(
 
   #pragma unroll 1
   for (int tile_idx = blockIdx.x; tile_idx < total_tiles; tile_idx += gridDim.x) {
-    const int bh     = tile_idx / T;
-    const int q_tile = tile_idx - bh * T;
+    const int bh     = tile_idx / T_q;
+    const int q_tile = tile_idx - bh * T_q;
     const int q_base = q_tile * 128;
     const int row0   = q_base + row0_l;
     const int row1   = q_base + row1_l;
@@ -313,13 +318,13 @@ __global__ void __launch_bounds__(384, 1) subfold_attn_sm120_ws_kernel(
     const float qk_scale_log2  = (inv_sqrt_d * LOG2E) / qk_inv_glob;
     const float peel_delta_raw = (PEEL_ENABLED && !DELTA_ZERO) ? (peel_delta * (qk_inv_glob / inv_sqrt_d)) : 0.0f;
     const __nv_bfloat16* const V_rot_bh = (PEEL_ENABLED && BF16_PEEL_READ)
-        ? (V_rot_bf16 + size_t(bh) * N_bf16_stride * 128) : nullptr;
+        ? (V_rot_bf16 + size_t(bh) * N_k_bf16_stride * 128) : nullptr;
 
     uint32_t q_a[3][4];
     uint32_t q_sfa[3];
     {
-      const uint32_t* Q_fp4_bh = Q_fp4 + size_t(bh) * N * 24;
-      const uint32_t* Q_sf_bh  = Q_sf  + size_t(bh) * N * 3;
+      const uint32_t* Q_fp4_bh = Q_fp4 + size_t(bh) * N_q_pad * 24;
+      const uint32_t* Q_sf_bh  = Q_sf  + size_t(bh) * N_q_pad * 3;
       const int row_sfa = q_base + c_warp_id * 16 + g + 8 * (tid & 1);
       #pragma unroll
       for (int kc = 0; kc < 3; ++kc) {
@@ -741,7 +746,7 @@ __global__ void __launch_bounds__(384, 1) subfold_attn_sm120_ws_kernel(
       if (++k_stage == kKStages) { k_stage = 0; k_phase ^= 1; }
 
       if constexpr (MASK_TAIL) {
-        const int n_tail = N_valid - (T - 1) * 128;
+        const int n_tail = N_k_valid - (T_k - 1) * 128;
         #pragma unroll
         for (int nt = 0; nt < 16; ++nt) {
           int col0 = nt * 8 + 2 * tid;
@@ -1249,7 +1254,7 @@ __global__ void __launch_bounds__(384, 1) subfold_attn_sm120_ws_kernel(
 
       if constexpr (PEEL_ENABLED && BF16_PEEL_READ) {
         if (__builtin_expect(__any_sync(0xffffffff, peel_prev_packed & 0x8080u), 0)) {
-          const __nv_bfloat16* V_rot_bh = V_rot_bf16 + size_t(bh) * N_bf16_stride * 128;
+          const __nv_bfloat16* V_rot_bh = V_rot_bf16 + size_t(bh) * N_k_bf16_stride * 128;
           if (peel_prev_packed & 0x0080u) {
             float pp = (DELTA_ZERO ? 2688.0f : p_peak_prev_hi) * sv;
             float2 vp = make_float2(pp, pp);
@@ -1277,7 +1282,7 @@ __global__ void __launch_bounds__(384, 1) subfold_attn_sm120_ws_kernel(
       float mt_hi, mt_lo;
       uint32_t p0_hi = 0, p0_lo = 0, p1_hi = 0, p1_lo = 0;
       float sum0_hi = 0.0f, sum0_lo = 0.0f, sum1_hi = 0.0f, sum1_lo = 0.0f;
-      if (T == 1 && N_valid < 128) {
+      if (T_k == 1 && N_k_valid < 128) {
         run_qk_core(std::true_type{}, std::false_type{}, 0, 0u,
                     s_hi, s_lo, gmax_hi, gmax_lo, mt_hi, mt_lo,
                     p0_hi, p0_lo, sum0_hi, sum0_lo, p1_hi, p1_lo, sum1_hi, sum1_lo);
@@ -1297,7 +1302,7 @@ __global__ void __launch_bounds__(384, 1) subfold_attn_sm120_ws_kernel(
                          p0_hi, p0_lo, sum0_hi, sum0_lo, p1_hi, p1_lo, sum1_hi, sum1_lo);
       if constexpr (PEEL_ENABLED && BF16_PEEL_READ) {
         if (__builtin_expect(any_peel_prev_flags != 0u, 0)) {
-          k_base_prev = v15_phys_tile<BIAS_MODE>(0, q_tile, T_full) * 128;
+          k_base_prev = v15_phys_tile<BIAS_MODE>(0, q_tile, T_k_full) * 128;
           if ((any_peel_prev_flags & 1u) && (peel_prev_packed & 0x0080u)) {
             const char* p = reinterpret_cast<const char*>(V_rot_bh + size_t(k_base_prev + int(peel_prev_packed & 127u)) * 128);
             if (tid < 2) asm volatile("prefetch.global.L1 [%0];\n" :: "l"(p + tid * 128));
@@ -1319,10 +1324,10 @@ __global__ void __launch_bounds__(384, 1) subfold_attn_sm120_ws_kernel(
     sv = ld_global_ordered_f32(&s_v_glob[bh]);
 
     // ========================================================================
-    // HOT MAINLOOP (t = 1 .. T_full - 1): Zero-Pressure Split-Phase Peel + Carried k_base
+    // HOT MAINLOOP (t = 1 .. T_k_full - 1): Zero-Pressure Split-Phase Peel + Carried k_base
     // ========================================================================
     #pragma unroll 1
-    for (int t = 1; t < T_full; ++t) {
+    for (int t = 1; t < T_k_full; ++t) {
       float2 s_hi[16], s_lo[16];
       float gmax_hi[4], gmax_lo[4];
       float mt_hi, mt_lo;
@@ -1368,7 +1373,7 @@ __global__ void __launch_bounds__(384, 1) subfold_attn_sm120_ws_kernel(
                                   peel_new_packed, any_peel_new_flags, p_peak_new_hi, p_peak_new_lo,
                                   p0_hi, p0_lo, sum0_hi, sum0_lo, p1_hi, p1_lo, sum1_hi, sum1_lo);
           if constexpr (BF16_PEEL_READ) {
-            k_base_new = v15_phys_tile<BIAS_MODE>(t, q_tile, T_full) * 128;
+            k_base_new = v15_phys_tile<BIAS_MODE>(t, q_tile, T_k_full) * 128;
             if ((any_peel_new_flags & 1u) && (peel_new_packed & 0x0080u)) {
               const char* p = reinterpret_cast<const char*>(V_rot_bh + size_t(k_base_new + int(peel_new_packed & 127u)) * 128);
               if (tid < 2) asm volatile("prefetch.global.L1 [%0];\n" :: "l"(p + tid * 128));
@@ -1401,7 +1406,7 @@ __global__ void __launch_bounds__(384, 1) subfold_attn_sm120_ws_kernel(
                                     peel_new_packed, any_peel_new_flags, p_peak_new_hi, p_peak_new_lo,
                                     p0_hi, p0_lo, sum0_hi, sum0_lo, p1_hi, p1_lo, sum1_hi, sum1_lo);
             if constexpr (BF16_PEEL_READ) {
-              k_base_new = v15_phys_tile<BIAS_MODE>(t, q_tile, T_full) * 128;
+              k_base_new = v15_phys_tile<BIAS_MODE>(t, q_tile, T_k_full) * 128;
               if ((any_peel_new_flags & 1u) && (peel_new_packed & 0x0080u)) {
                 const char* p = reinterpret_cast<const char*>(V_rot_bh + size_t(k_base_new + int(peel_new_packed & 127u)) * 128);
                 if (tid < 2) asm volatile("prefetch.global.L1 [%0];\n" :: "l"(p + tid * 128));
@@ -1790,7 +1795,7 @@ __global__ void __launch_bounds__(384, 1) subfold_attn_sm120_ws_kernel(
         if (lane == 0) mbarrier_arrive(&smem.mbar_v_empty[v_stage]);
         if (++v_stage == kVStages) { v_stage = 0; v_phase ^= 1; }
       } else {
-        run_pv_standalone(v15_phys_tile<BIAS_MODE>(t - 1, q_tile, T_full) * 128);
+        run_pv_standalone(v15_phys_tile<BIAS_MODE>(t - 1, q_tile, T_k_full) * 128);
         run_softmax_standalone(s_hi, s_lo, gmax_hi, gmax_lo,
                                peel_new_packed, p_peak_new_hi, p_peak_new_lo,
                                p_next_a, p_next_sfa, w_new_hi, w_new_lo);
@@ -1833,9 +1838,9 @@ __global__ void __launch_bounds__(384, 1) subfold_attn_sm120_ws_kernel(
     }
 
     // ========================================================================
-    // COLD PARTIAL LAST TILE (ONLY executes once when N_valid % 128 != 0 && T > 1!)
+    // COLD PARTIAL LAST TILE (ONLY executes once when N_k_valid % 128 != 0 && T_k > 1!)
     // ========================================================================
-    if (T > 1 && T_full < T) {
+    if (T_k > 1 && T_k_full < T_k) {
       float2 s_hi[16], s_lo[16];
       float gmax_hi[4], gmax_lo[4];
       float mt_hi, mt_lo;
@@ -1873,7 +1878,7 @@ __global__ void __launch_bounds__(384, 1) subfold_attn_sm120_ws_kernel(
                          peel_new_packed, dummy_peel_flags, p_peak_new_hi, p_peak_new_lo,
                          p0_hi, p0_lo, sum0_hi, sum0_lo, p1_hi, p1_lo, sum1_hi, sum1_lo);
 
-      run_pv_standalone(v15_phys_tile<BIAS_MODE>(T - 2, q_tile, T_full) * 128);
+      run_pv_standalone(v15_phys_tile<BIAS_MODE>(T_k - 2, q_tile, T_k_full) * 128);
       if (__any_sync(0xffffffff, rescale_hi | rescale_lo)) {
         if (rescale_hi) {
           float2 va = make_float2(alpha_hi, alpha_hi);
@@ -1897,9 +1902,9 @@ __global__ void __launch_bounds__(384, 1) subfold_attn_sm120_ws_kernel(
     }
 
     // ========================================================================
-    // EPILOGUE: Drain final PV(T-1) + BlockMean(T-1) + Peel(T-1) -> Zero-Pad Store!
+    // EPILOGUE: Drain final PV(T_k-1) + BlockMean(T_k-1) + Peel(T_k-1) -> Zero-Pad Store!
     // ========================================================================
-    run_pv_standalone(v15_phys_tile<BIAS_MODE>(T - 1, q_tile, T_full) * 128);
+    run_pv_standalone(v15_phys_tile<BIAS_MODE>(T_k - 1, q_tile, T_k_full) * 128);
 
     const float inv_l_hi = 1.0f / (sv * fmaxf(l_run_hi, 1e-20f));
     const float inv_l_lo = 1.0f / (sv * fmaxf(l_run_lo, 1e-20f));
@@ -1923,8 +1928,8 @@ __global__ void __launch_bounds__(384, 1) subfold_attn_sm120_ws_kernel(
       }
     };
 
-    if (row0 < N_valid) {
-      __nv_bfloat16* out0 = O_128 + (size_t(bh) * N_bf16_stride + row0) * 128;
+    if (row0 < N_q_valid) {
+      __nv_bfloat16* out0 = O_128 + (size_t(bh) * N_q_out_stride + row0) * 128;
       if constexpr (V_FOLD) {
         #pragma unroll
         for (int dt = 0; dt < 12; ++dt) {
@@ -1944,8 +1949,8 @@ __global__ void __launch_bounds__(384, 1) subfold_attn_sm120_ws_kernel(
         }
       }
     }
-    if (row1 < N_valid) {
-      __nv_bfloat16* out1 = O_128 + (size_t(bh) * N_bf16_stride + row1) * 128;
+    if (row1 < N_q_valid) {
+      __nv_bfloat16* out1 = O_128 + (size_t(bh) * N_q_out_stride + row1) * 128;
       if constexpr (V_FOLD) {
         #pragma unroll
         for (int dt = 0; dt < 12; ++dt) {
@@ -1976,14 +1981,16 @@ void launch_subfold_attn_sm120(
     const void* dS_q_bf16, const void* dS_k_bf16, const float* mu_tilde,
     const float* s_q_glob, const float* s_k_glob, const float* s_v_glob,
     void* O_128,
-    int BH, int N, int N_valid, int N_bf16_stride, float inv_sqrt_d, float peel_delta,
+    int BH, int N_q_pad, int N_q_valid, int N_q_out_stride,
+    int N_k_pad, int N_k_valid, int N_k_bf16_stride,
+    float inv_sqrt_d, float peel_delta,
     int bias_mode, bool peel_enabled, bool bf16_peel_read, bool use_4over6_p, bool v_fold,
     cudaStream_t stream) {
   static int num_sms = 0;
   if (num_sms == 0) {
     cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, 0);
   }
-  const int total_tiles = BH * (N / 128);
+  const int total_tiles = BH * (N_q_pad / 128);
   dim3 grid(total_tiles < num_sms ? total_tiles : num_sms, 1, 1);
   dim3 block(384, 1, 1);
   const bool delta_zero = (peel_delta == 0.0f);
@@ -2011,7 +2018,8 @@ void launch_subfold_attn_sm120(
         mu_tilde, \
         s_q_glob, s_k_glob, s_v_glob, \
         reinterpret_cast<__nv_bfloat16*>(O_128), \
-        BH, N, N_valid, N_bf16_stride, inv_sqrt_d, peel_delta); \
+        BH, N_q_pad, N_q_valid, N_q_out_stride, \
+        N_k_pad, N_k_valid, N_k_bf16_stride, inv_sqrt_d, peel_delta); \
   } while (0)
 
   if (!v_fold) {

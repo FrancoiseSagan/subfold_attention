@@ -210,7 +210,92 @@ def test_3_fused_attention():
     print("  ALL FUSED ATTENTION TESTS PASSED!")
 
 
+def test_4_asymmetric_seq_len():
+    print("\n=== Test 4: Native Asymmetric Sequence Lengths (N_q != N_k) ===")
+    torch.manual_seed(2026)
+
+    def _make_qkv(H: int, N_q: int, N_k: int):
+        Q = torch.randn(1, H, N_q, 128, device=device, dtype=torch.bfloat16)
+        K = torch.randn(1, H, N_k, 128, device=device, dtype=torch.bfloat16)
+        V = torch.randn(1, H, N_k, 128, device=device, dtype=torch.bfloat16)
+        Q[:, :, :, :8] *= 4.0
+        K[:, :, :, :8] *= 4.0
+        K += 2.0
+        return Q, K, V
+
+    cases = [
+        # (H, N_q, N_k, label)
+        (4, 37, 53, "short_nq_lt_nk"),
+        (4, 73, 19, "short_nq_gt_nk"),
+        (4, 64, 128, "subtile_q_full_k"),
+        (4, 256, 77, "cross_attn_nq_gt_nk"),
+        (4, 512, 550, "aligned_q_unaligned_k"),
+        (4, 550, 512, "unaligned_q_aligned_k"),
+        (4, 550, 700, "both_unaligned_lt"),
+        (4, 700, 300, "both_unaligned_gt"),
+        (4, 4096, 512, "long_q_short_k"),
+    ]
+    scale = 1.0 / math.sqrt(128.0)
+    for H, N_q, N_k, label in cases:
+        Q, K, V = _make_qkv(H, N_q, N_k)
+        S_ref = torch.matmul(Q.float(), K.float().transpose(-1, -2)) * scale
+        O_ref = torch.matmul(torch.softmax(S_ref, dim=-1), V.float())
+
+        for vf in (False, True, "auto"):
+            cache = SubFoldBasisCache()
+            O_def = subfold_fp4_attention(Q, K, V, v_fold=vf, cache=cache, update_cache=True)
+            assert O_def.shape == (1, H, N_q, 128), f"Bad shape {O_def.shape}"
+            assert torch.isfinite(O_def).all(), f"Non-finite output on {label} v_fold={vf}"
+            O_hit = subfold_fp4_attention(Q, K, V, v_fold=vf, cache=cache, update_cache=False)
+            assert (O_def.float() - O_hit.float()).abs().max().item() == 0.0, f"Cache mismatch on {label}"
+            O_det = subfold_fp4_attention(Q, K, V, v_fold=vf)
+            assert (O_def.float() - O_det.float()).abs().max().item() == 0.0, f"Non-deterministic on {label}"
+            s_db = snr_db(O_ref, O_def)
+            assert s_db > 19.0, f"Low SNR {s_db:.2f} dB on {label} (N_q={N_q}, N_k={N_k}, v_fold={vf})"
+
+        O_qs = subfold_fp4_attention(Q, K, V, use_q_smooth=True)
+        assert O_qs.shape == (1, H, N_q, 128) and torch.isfinite(O_qs).all()
+        s_qs = snr_db(O_ref, O_qs)
+        assert s_qs > 19.0, f"Low use_q_smooth SNR {s_qs:.2f} dB on {label}"
+
+        O_bi = subfold_fp4_attention(Q, K, V, use_bias=True)
+        assert O_bi.shape == (1, H, N_q, 128) and torch.isfinite(O_bi).all()
+        s_bi = snr_db(O_ref, O_bi)
+        assert s_bi > 19.0, f"Low use_bias SNR {s_bi:.2f} dB on {label}"
+
+        O_np = subfold_fp4_attention(Q, K, V, peel_enabled=False)
+        assert O_np.shape == (1, H, N_q, 128) and torch.isfinite(O_np).all()
+        print(
+            f"  {label:24s} (N_q={N_q:4d}, N_k={N_k:4d}) | "
+            f"default={snr_db(O_ref, O_def):5.2f}dB | q_smooth={s_qs:5.2f}dB | bias={s_bi:5.2f}dB"
+        )
+
+    # Verify Qwen-Image-2.1 shape (N_q=16384, N_k=16409):
+    #   (a) Given the same basis, native vs zero-padded Q must be 100% bit-exact (max_diff == 0.0);
+    #   (b) With fresh basis, W_qk agrees to ~1 BF16 ULP (cuBLAS K=4096 vs K=4121 reduction order).
+    H, N_q, N_k = 4, 16384, 16409
+    Q, K, V = _make_qkv(H, N_q, N_k)
+    Q_pad = torch.cat([Q, torch.zeros((1, H, N_k - N_q, 128), device=device, dtype=Q.dtype)], dim=2).contiguous()
+    for vf in (False, True):
+        cache_shared = SubFoldBasisCache()
+        O_native = subfold_fp4_attention(Q, K, V, v_fold=vf, cache=cache_shared, update_cache=True)
+        O_padded_same_basis = subfold_fp4_attention(Q_pad, K, V, v_fold=vf, cache=cache_shared, update_cache=False)[:, :, :N_q, :]
+        same_basis_diff = (O_native.float() - O_padded_same_basis.float()).abs().max().item()
+        cache_pad = SubFoldBasisCache()
+        _ = subfold_fp4_attention(Q_pad, K, V, v_fold=vf, cache=cache_pad, update_cache=True)
+        w_diff = (cache_shared.W_qk.float() - cache_pad.W_qk.float()).abs().max().item()
+        print(
+            f"  Qwen2.1 shape (16384 vs 16409) v_fold={str(vf):5s} | "
+            f"same-basis max_diff={same_basis_diff:.3e} | fresh W_qk max_diff={w_diff:.3e}"
+        )
+        assert same_basis_diff == 0.0, f"Expected bit-exact match vs zero-padded Q with shared basis, got {same_basis_diff}"
+        assert w_diff < 1e-2, f"Unexpectedly large fresh W_qk diff: {w_diff}"
+
+    print("  ALL ASYMMETRIC N_q != N_k TESTS PASSED!")
+
+
 if __name__ == "__main__":
     test_1_raw_ptx_mma()
     test_2_pack_and_dequant()
     test_3_fused_attention()
+    test_4_asymmetric_seq_len()
