@@ -804,7 +804,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("test_mma_nvfp4", &test_mma_nvfp4_cuda,
         "Unit test for SM120 NVFP4 m16n8k64 PTX");
   m.def("subfold_attn_sm120", &subfold_attn_sm120_cuda,
-        "Fused SM120 SubFold-FP4 attention kernel (192/160 or 192/128, native N_q != N_k)",
+        "Fused SM120 SubFold-FP4 attention kernel (192/160 or 192/128)",
         py::arg("Q_fp4"), py::arg("Q_sf"),
         py::arg("K_fp4"), py::arg("K_sf"),
         py::arg("V_fp4_t"), py::arg("V_sf_t"),

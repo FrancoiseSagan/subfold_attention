@@ -95,7 +95,7 @@ def _run_zero_pad_fast_path(
     update_cache: bool,
     offline_v: bool,
 ) -> torch.Tensor:
-    """Zero-pad fast path avoiding F.pad input copies and output slice copies (supports N_q != N_k)."""
+    """Zero-pad fast path avoiding F.pad input copies and output slice copies."""
     BH, _, D = q3.shape
     req_v_fold: Union[bool, str] = True if use_q_smooth else v_fold
     W_qk, W_v, eff_v_fold = _resolve_fast_path_bases(
@@ -258,7 +258,6 @@ def subfold_fp4_attention(
     """
     Execute fused SM120 SubFold-FP4 attention on Q in [B, H, N_q, 128] and K, V in [B, H, N_k, 128] (BF16).
 
-    Supports arbitrary sequence lengths including N_q != N_k (both N_q < N_k and N_q > N_k).
     Default algorithm:
       - QK: 192-dim dual-NVFP4 channel-axis subspace folding (r_QK = 32) + Global-K-Smooth.
       - V:  Zero-write Block-128 centering + on-demand token-axis subspace folding (v_fold="auto"):

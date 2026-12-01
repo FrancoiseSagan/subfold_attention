@@ -274,7 +274,6 @@ def compute_subfold_bases(
     """
     Compute fused orthogonal rotation matrices W_QK (and on-demand W_V) in BF16 ([BH, 128, 128]).
 
-    Supports both self-attention (N_q == N_k) and asymmetric attention (N_q != N_k).
     Subsamples up to `n_subsample` tokens while preserving block 0 and any partial tail block
     (e.g., MM-DiT text tokens), and selects V subspace folding dimension r_V in {0, 32} via
     the token-norm peak-to-median criterion (tokP2M > v_fold_threshold -> r_V=32; else r_V=0).
