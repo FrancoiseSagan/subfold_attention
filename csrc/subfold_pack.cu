@@ -1,5 +1,6 @@
 #include "nvfp4_ptx.cuh"
 #include "subfold_kernels.cuh"
+#include <c10/cuda/CUDAException.h>
 #include <cuda_bf16.h>
 #include <math.h>
 
@@ -154,10 +155,26 @@ __global__ void pack_qk_192_kernel(
     int N_stride,
     int N_pad,
     int N_valid) {
-  int bh  = blockIdx.y;
-  int tid = threadIdx.x;
-  int row = blockIdx.x * 32 + (tid >> 3);
-  int g   = tid & 7;  // 0..7 (100% coalesced 256B cache-line loads!)
+  int bh   = blockIdx.y;
+  int tid  = threadIdx.x;
+  int wid  = tid >> 5;
+  int lane = tid & 31;
+  // Warp-uniform mapping (0 warp divergence on g >= 6 dual-NVFP4 residual pass, 100% sector-coalesced!):
+  //   Warps 0..3: g in 0..3 (4 threads/row x 8 rows/warp -> 128B cache-line coalesced, 1x quant)
+  //   Warps 4..5: g in 4..5 (2 threads/row x 16 rows/warp -> 64B 2-sector coalesced, 1x quant)
+  //   Warps 6..7: g in 6..7 (2 threads/row x 16 rows/warp -> 64B 2-sector coalesced, 2x quant)
+  int row_loc, g;
+  if (wid < 4) {
+    row_loc = wid * 8 + (lane >> 2);
+    g       = lane & 3;
+  } else if (wid < 6) {
+    row_loc = (wid - 4) * 16 + (lane >> 1);
+    g       = 4 + (lane & 1);
+  } else {
+    row_loc = (wid - 6) * 16 + (lane >> 1);
+    g       = 6 + (lane & 1);
+  }
+  int row = blockIdx.x * 32 + row_loc;
   int T   = N_pad >> 7;
 
   uint4 v0 = make_uint4(0u, 0u, 0u, 0u);
@@ -252,7 +269,7 @@ __global__ void pack_qk_192_kernel(
   float dummy[16];
   quant_group16_thread<USE_4OVER6, false>(x, s_glob, lo1, hi1, sf1, dummy);
 
-  if (g < 6) {
+  if (wid < 6) {
     if constexpr (IS_Q) {
       *reinterpret_cast<uint2*>(&out_fp4[g * 2]) = make_uint2(lo1, hi1);
       out_sf[g] = sf1;
@@ -286,9 +303,10 @@ __global__ void pack_qk_192_kernel(
 }
 
 // ============================================================================
-// Zero-Pad Coalesced Transposed V Packing + SM120 PDL
-//   PDL_PRELOAD=true: loads V_rot into SMEM s_v[32][136] BEFORE pdl_wait()!
-//   READ_AMAX=true: computes s_glob from amax directly (0 finalize_s_glob_1 launches!)
+// Zero-Pad Coalesced 64-Row (1 kc) Paired-Row Transposed V Packing + SM120 PDL
+//   - Packs adjacent rows (2*p, 2*p+1) via 1 warp-shuffle into uint32_t s_v_pair[32][128] (16,384 B)
+//   - Since pi32 preserves bit 0, load_group16 issues 8 LDS.U32 instead of 16 LDS.U16 (-50% MIO ops, 0 bank conflicts!)
+//   - Only half=1 writes s_sf16_hi[160] (320 B) -> total SMEM 16,704 B -> 6 CTAs/SM on VF=0!
 // ============================================================================
 template <bool USE_4OVER6, bool SUB_MU, bool V_FOLD, bool READ_AMAX = false, bool PDL_PRELOAD = false, bool EARLY_TRIGGER = false>
 __global__ void pack_v_transposed_kernel(
@@ -301,70 +319,80 @@ __global__ void pack_v_transposed_kernel(
     int N_stride,
     int N_pad,
     int N_valid) {
-  int bh    = blockIdx.y;
-  int blk32 = blockIdx.x;
-  int tid   = threadIdx.x;
-  int T     = N_pad >> 7;
-  int t     = blk32 >> 2;
-  int sub32 = blk32 & 3;
-  int row_base = blk32 * 32;
-  const bool full_valid = (row_base + 32 <= N_valid);
+  const int bh       = blockIdx.y;
+  const int blk64    = blockIdx.x;  // 0 .. N_pad/64 - 1
+  const int tid      = threadIdx.x; // 0 .. 255
+  const int T        = N_pad >> 7;
+  const int t        = blk64 >> 1;
+  const int kc       = blk64 & 1;   // 0 or 1
+  const int row_base = blk64 * 64;
+  const bool full_valid = (row_base + 64 <= N_valid);
 
-  // +8 BF16 (16B) padding keeps 16B uint4 alignment while shifting row stride by 4 SMEM banks (0 bank conflicts!)
-  __shared__ __nv_bfloat16 s_v[32][136];
+  __shared__ uint32_t s_v_pair[32][128]; // 16,384 B (0 bank conflicts on LDS.32 [p][d]!)
+  __shared__ uint16_t s_sf16_hi[160];    //    320 B (total 16,704 B <= 16,896 B -> 6 CTAs/SM on VF=0!)
+
   const uint4* v_u4 = reinterpret_cast<const uint4*>(
       V_rot + (size_t(bh) * N_stride + size_t(row_base)) * 128);
-  int col_vec = tid & 15;
-  int r0      = tid >> 4;
-  int r1      = r0 + 16;
+  const int col_vec = tid & 15;
+  const int r_base  = tid >> 4;
+  const bool is_odd = (r_base & 1) != 0;
   const uint4 zero_u4 = make_uint4(0u, 0u, 0u, 0u);
+
+  auto load_and_pair = [&](int i, bool ordered) __attribute__((always_inline)) {
+    int r = r_base + i * 16;
+    uint4 v;
+    if (full_valid || (row_base + r < N_valid)) {
+      v = ordered ? ld_global_ordered_u32x4(&v_u4[r * 16 + col_vec]) : v_u4[r * 16 + col_vec];
+    } else {
+      v = zero_u4;
+    }
+    uint32_t a0 = is_odd ? v.z : v.x;
+    uint32_t a1 = is_odd ? v.w : v.y;
+    uint32_t p0 = __shfl_xor_sync(0xffffffff, is_odd ? v.x : v.z, 16);
+    uint32_t p1 = __shfl_xor_sync(0xffffffff, is_odd ? v.y : v.w, 16);
+    uint32_t e0 = is_odd ? p0 : a0;
+    uint32_t o0 = is_odd ? a0 : p0;
+    uint32_t e1 = is_odd ? p1 : a1;
+    uint32_t o1 = is_odd ? a1 : p1;
+    uint32_t q0 = __byte_perm(e0, o0, 0x5410u);
+    uint32_t q1 = __byte_perm(e0, o0, 0x7632u);
+    uint32_t q2 = __byte_perm(e1, o1, 0x5410u);
+    uint32_t q3 = __byte_perm(e1, o1, 0x7632u);
+    int pair_r = r >> 1;
+    int col_out = col_vec * 8 + (is_odd ? 4 : 0);
+    *reinterpret_cast<uint4*>(&s_v_pair[pair_r][col_out]) = make_uint4(q0, q1, q2, q3);
+  };
+
   if constexpr (!PDL_PRELOAD) {
     pdl_wait();
-    *reinterpret_cast<uint4*>(&s_v[r0][col_vec * 8]) =
-        (full_valid || (row_base + r0 < N_valid)) ? ld_global_ordered_u32x4(&v_u4[r0 * 16 + col_vec]) : zero_u4;
-    *reinterpret_cast<uint4*>(&s_v[r1][col_vec * 8]) =
-        (full_valid || (row_base + r1 < N_valid)) ? ld_global_ordered_u32x4(&v_u4[r1 * 16 + col_vec]) : zero_u4;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) load_and_pair(i, true);
   } else {
-    *reinterpret_cast<uint4*>(&s_v[r0][col_vec * 8]) =
-        (full_valid || (row_base + r0 < N_valid)) ? v_u4[r0 * 16 + col_vec] : zero_u4;
-    *reinterpret_cast<uint4*>(&s_v[r1][col_vec * 8]) =
-        (full_valid || (row_base + r1 < N_valid)) ? v_u4[r1 * 16 + col_vec] : zero_u4;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) load_and_pair(i, false);
   }
   __syncthreads();
   if constexpr (PDL_PRELOAD) {
     pdl_wait();
   }
   if constexpr (EARLY_TRIGGER) {
-    // Disjoint next V chunk's block128_mu_amax can start prefetching DRAM immediately while we quantize!
+    // Disjoint next V chunk's block128_mu_amax or subfold_attn_sm120 can start prefetching DRAM immediately!
     pdl_trigger();
   }
 
-  int d      = tid & 127;
-  int hg     = tid >> 7;
-  int g_in_t = sub32 * 2 + hg;
-  int kc     = g_in_t >> 2;
-  int g_kc   = g_in_t & 3;
-  int half   = g_kc >> 1;
-  int off2   = (g_kc & 1) * 2;
+  const int d    = tid & 127;
+  const int half = tid >> 7;  // 0 or 1 (sub32 within kc: handles g_kc = 2*half and 2*half+1)
 
   float s_glob;
   if constexpr (READ_AMAX) {
     s_glob = (448.0f * 6.0f) / fmaxf(ld_global_ordered_f32(&s_glob_per_bh[bh]), 1e-6f);
-    if (blk32 == 0 && tid == 0) {
+    if (blk64 == 0 && tid == 0) {
       s_glob_out[bh] = s_glob;
     }
   } else {
     s_glob = ld_global_ordered_f32(&s_glob_per_bh[bh]);
   }
-  float mu_d   = SUB_MU ? ld_global_ordered_f32(&mu_tilde[(size_t(bh) * T + t) * 128 + d]) : 0.0f;
-
-  float x[16];
-  #pragma unroll
-  for (int i = 0; i < 16; ++i) {
-    int j_loc = pi32(hg * 16 + i);
-    float val = __uint_as_float(static_cast<uint32_t>(__bfloat16_as_ushort(s_v[j_loc][d])) << 16);
-    x[i] = SUB_MU ? (val - mu_d) : val;
-  }
+  const float mu_d = SUB_MU ? ld_global_ordered_f32(&mu_tilde[(size_t(bh) * T + t) * 128 + d]) : 0.0f;
 
   constexpr int TILE_U32 = V_FOLD ? 2560 : 2048;
   constexpr int KC_U32   = V_FOLD ? 1280 : 1024;
@@ -372,40 +400,84 @@ __global__ void pack_v_transposed_kernel(
   constexpr int KC_SF    = V_FOLD ? 640  : 512;
 
   uint32_t* tile_fp4 = V_fp4_t + (size_t(bh) * T + t) * TILE_U32 + kc * KC_U32;
-  uint8_t*  tile_sf  = V_sf_t  + (size_t(bh) * T + t) * TILE_SF  + kc * KC_SF;
+  uint32_t* tile_sf4 = reinterpret_cast<uint32_t*>(V_sf_t + (size_t(bh) * T + t) * TILE_SF + kc * KC_SF);
 
-  auto store_v_row = [&](int d_out, uint32_t lo, uint32_t hi, uint8_t sf) {
+  auto store_fp4_u4 = [&](int d_out, uint32_t lo0, uint32_t hi0, uint32_t lo1, uint32_t hi1) {
     int d_grp = d_out >> 2;
     int sub   = d_out & 3;
     int swz   = (sub * 2 + half) ^ (d_grp & 7);
-    uint32_t* dst = tile_fp4 + d_grp * 32 + swz * 4 + off2;
-    *reinterpret_cast<uint2*>(dst) = make_uint2(lo, hi);
-    tile_sf[d_out * 4 + g_kc] = sf;
+    uint32_t* dst = tile_fp4 + d_grp * 32 + swz * 4;
+    *reinterpret_cast<uint4*>(dst) = make_uint4(lo0, hi0, lo1, hi1);
   };
 
+  auto load_group16 = [&](int sub_hg, float x[16]) __attribute__((always_inline)) {
+    const int base16 = half * 16;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      int pair_idx = base16 + (pi32(sub_hg * 16 + i * 2) >> 1);
+      float2 f = bf16x2_to_f32x2_fast(s_v_pair[pair_idx][d]);
+      x[2 * i + 0] = SUB_MU ? (f.x - mu_d) : f.x;
+      x[2 * i + 1] = SUB_MU ? (f.y - mu_d) : f.y;
+    }
+  };
+
+  uint16_t my_sf_a = 0, my_sf_b = 0;
   if constexpr (!V_FOLD) {
-    float dummy[16];
-    uint32_t lo, hi;
-    uint8_t sf;
-    quant_group16_thread<USE_4OVER6, false>(x, s_glob, lo, hi, sf, dummy);
-    store_v_row(d, lo, hi, sf);
+    float x[16], dummy[16];
+    uint32_t lo0, hi0, lo1, hi1;
+    uint8_t sf0, sf1;
+    load_group16(0, x);
+    quant_group16_thread<USE_4OVER6, false>(x, s_glob, lo0, hi0, sf0, dummy);
+    load_group16(1, x);
+    quant_group16_thread<USE_4OVER6, false>(x, s_glob, lo1, hi1, sf1, dummy);
+    store_fp4_u4(d, lo0, hi0, lo1, hi1);
+    my_sf_a = static_cast<uint16_t>(sf0) | (static_cast<uint16_t>(sf1) << 8);
+    if (half == 1) s_sf16_hi[d] = my_sf_a;
   } else {
     if (d < 96) {
-      float dummy[16];
-      uint32_t lo, hi;
-      uint8_t sf;
-      quant_group16_thread<USE_4OVER6, false>(x, s_glob, lo, hi, sf, dummy);
-      store_v_row(d, lo, hi, sf);
+      float x[16], dummy[16];
+      uint32_t lo0, hi0, lo1, hi1;
+      uint8_t sf0, sf1;
+      load_group16(0, x);
+      quant_group16_thread<USE_4OVER6, false>(x, s_glob, lo0, hi0, sf0, dummy);
+      load_group16(1, x);
+      quant_group16_thread<USE_4OVER6, false>(x, s_glob, lo1, hi1, sf1, dummy);
+      store_fp4_u4(d, lo0, hi0, lo1, hi1);
+      my_sf_a = static_cast<uint16_t>(sf0) | (static_cast<uint16_t>(sf1) << 8);
+      if (half == 1) s_sf16_hi[d] = my_sf_a;
     } else {
-      float dq1[16], res[16], dummy[16];
-      uint32_t lo1, hi1, lo2, hi2;
-      uint8_t sf1, sf2;
-      quant_group16_thread<USE_4OVER6, true>(x, s_glob, lo1, hi1, sf1, dq1);
+      float x[16], dq[16], res[16], dummy[16];
+      uint32_t lo0a, hi0a, lo0b, hi0b, lo1a, hi1a, lo1b, hi1b;
+      uint8_t sf0a, sf0b, sf1a, sf1b;
+      load_group16(0, x);
+      quant_group16_thread<USE_4OVER6, true>(x, s_glob, lo0a, hi0a, sf0a, dq);
       #pragma unroll
-      for (int i = 0; i < 16; ++i) res[i] = x[i] - dq1[i];
-      quant_group16_thread<USE_4OVER6, false>(res, s_glob, lo2, hi2, sf2, dummy);
-      store_v_row(d,      lo1, hi1, sf1);
-      store_v_row(d + 32, lo2, hi2, sf2);
+      for (int i = 0; i < 16; ++i) res[i] = x[i] - dq[i];
+      quant_group16_thread<USE_4OVER6, false>(res, s_glob, lo0b, hi0b, sf0b, dummy);
+
+      load_group16(1, x);
+      quant_group16_thread<USE_4OVER6, true>(x, s_glob, lo1a, hi1a, sf1a, dq);
+      #pragma unroll
+      for (int i = 0; i < 16; ++i) res[i] = x[i] - dq[i];
+      quant_group16_thread<USE_4OVER6, false>(res, s_glob, lo1b, hi1b, sf1b, dummy);
+
+      store_fp4_u4(d,      lo0a, hi0a, lo1a, hi1a);
+      store_fp4_u4(d + 32, lo0b, hi0b, lo1b, hi1b);
+      my_sf_a = static_cast<uint16_t>(sf0a) | (static_cast<uint16_t>(sf1a) << 8);
+      my_sf_b = static_cast<uint16_t>(sf0b) | (static_cast<uint16_t>(sf1b) << 8);
+      if (half == 1) {
+        s_sf16_hi[d]      = my_sf_a;
+        s_sf16_hi[d + 32] = my_sf_b;
+      }
+    }
+  }
+  __syncthreads();
+  if (half == 0) {
+    tile_sf4[d] = static_cast<uint32_t>(my_sf_a) | (static_cast<uint32_t>(s_sf16_hi[d]) << 16);
+    if constexpr (V_FOLD) {
+      if (d >= 96) {
+        tile_sf4[d + 32] = static_cast<uint32_t>(my_sf_b) | (static_cast<uint32_t>(s_sf16_hi[d + 32]) << 16);
+      }
     }
   }
   if constexpr (!EARLY_TRIGGER) {
@@ -413,110 +485,94 @@ __global__ void pack_v_transposed_kernel(
   }
 }
 
+template <bool ISQ, bool SUBM, bool RAMAX, bool PREL>
+static void dispatch_pack_qk_u46(
+    const void* X_rot, void* X_fp4, void* X_sf, const float* s_or_amax, float* s_glob_out,
+    const float* mean_per_bh, int BH, int N_stride, int N_pad, int N_valid,
+    bool use_4over6, cudaStream_t stream) {
+  dim3 grid(N_pad / 32, BH);
+  dim3 block(256);
+  auto run = [&](auto u46_tag) {
+    constexpr bool U46 = decltype(u46_tag)::value;
+    C10_CUDA_CHECK(launch_kernel_pdl(
+        pack_qk_192_kernel<ISQ, U46, SUBM, RAMAX, PREL>, grid, block, 0, stream,
+        reinterpret_cast<const __nv_bfloat16*>(X_rot),
+        reinterpret_cast<uint32_t*>(X_fp4),
+        reinterpret_cast<uint8_t*>(X_sf), s_or_amax, s_glob_out, mean_per_bh, N_stride, N_pad, N_valid));
+  };
+  if (use_4over6) run(std::true_type{});
+  else            run(std::false_type{});
+}
+
 void launch_pack_qk_192(
     const void* X_rot, void* X_fp4, void* X_sf, const float* s_glob,
     const float* mean_per_bh,
     int BH, int N_stride, int N_pad, int N_valid, bool is_q, bool use_4over6, cudaStream_t stream) {
-  dim3 grid(N_pad / 32, BH);
-  dim3 block(256);
   const bool sub_mean = (mean_per_bh != nullptr);
-#define LAUNCH_PACK_QK(ISQ, U46, SUBM) \
-  launch_kernel_pdl( \
-      pack_qk_192_kernel<ISQ, U46, SUBM, false, false>, grid, block, 0, stream, \
-      reinterpret_cast<const __nv_bfloat16*>(X_rot), \
-      reinterpret_cast<uint32_t*>(X_fp4), \
-      reinterpret_cast<uint8_t*>(X_sf), s_glob, static_cast<float*>(nullptr), mean_per_bh, N_stride, N_pad, N_valid)
-
   if (is_q) {
-    if (use_4over6) {
-      if (sub_mean) LAUNCH_PACK_QK(true, true, true);
-      else          LAUNCH_PACK_QK(true, true, false);
-    } else {
-      if (sub_mean) LAUNCH_PACK_QK(true, false, true);
-      else          LAUNCH_PACK_QK(true, false, false);
-    }
+    if (sub_mean) dispatch_pack_qk_u46<true,  true,  false, false>(X_rot, X_fp4, X_sf, s_glob, nullptr, mean_per_bh, BH, N_stride, N_pad, N_valid, use_4over6, stream);
+    else          dispatch_pack_qk_u46<true,  false, false, false>(X_rot, X_fp4, X_sf, s_glob, nullptr, mean_per_bh, BH, N_stride, N_pad, N_valid, use_4over6, stream);
   } else {
-    if (use_4over6) {
-      if (sub_mean) LAUNCH_PACK_QK(false, true, true);
-      else          LAUNCH_PACK_QK(false, true, false);
-    } else {
-      if (sub_mean) LAUNCH_PACK_QK(false, false, true);
-      else          LAUNCH_PACK_QK(false, false, false);
-    }
+    if (sub_mean) dispatch_pack_qk_u46<false, true,  false, false>(X_rot, X_fp4, X_sf, s_glob, nullptr, mean_per_bh, BH, N_stride, N_pad, N_valid, use_4over6, stream);
+    else          dispatch_pack_qk_u46<false, false, false, false>(X_rot, X_fp4, X_sf, s_glob, nullptr, mean_per_bh, BH, N_stride, N_pad, N_valid, use_4over6, stream);
   }
-#undef LAUNCH_PACK_QK
 }
 
 void launch_pack_qk_192_pdl(
     const void* X_rot, void* X_fp4, void* X_sf, const float* s_or_amax, float* s_glob_out,
     const float* mean_per_bh,
     int BH, int N_stride, int N_pad, int N_valid, bool is_q, bool use_4over6, bool read_amax, bool pdl_preload, cudaStream_t stream) {
-  dim3 grid(N_pad / 32, BH);
-  dim3 block(256);
   const bool sub_mean = (mean_per_bh != nullptr);
-#define LAUNCH_PACK_QK_PDL(ISQ, U46, SUBM, RAMAX, PREL) \
-  launch_kernel_pdl( \
-      pack_qk_192_kernel<ISQ, U46, SUBM, RAMAX, PREL>, grid, block, 0, stream, \
-      reinterpret_cast<const __nv_bfloat16*>(X_rot), \
-      reinterpret_cast<uint32_t*>(X_fp4), \
-      reinterpret_cast<uint8_t*>(X_sf), s_or_amax, s_glob_out, mean_per_bh, N_stride, N_pad, N_valid)
-
-  if (is_q && read_amax && !sub_mean) {
-    if (pdl_preload) {
-      if (use_4over6) LAUNCH_PACK_QK_PDL(true, true,  false, true, true);
-      else            LAUNCH_PACK_QK_PDL(true, false, false, true, true);
+  if (read_amax && !sub_mean) {
+    if (is_q) {
+      if (pdl_preload) dispatch_pack_qk_u46<true,  false, true, true >(X_rot, X_fp4, X_sf, s_or_amax, s_glob_out, mean_per_bh, BH, N_stride, N_pad, N_valid, use_4over6, stream);
+      else             dispatch_pack_qk_u46<true,  false, true, false>(X_rot, X_fp4, X_sf, s_or_amax, s_glob_out, mean_per_bh, BH, N_stride, N_pad, N_valid, use_4over6, stream);
     } else {
-      if (use_4over6) LAUNCH_PACK_QK_PDL(true, true,  false, true, false);
-      else            LAUNCH_PACK_QK_PDL(true, false, false, true, false);
-    }
-  } else if (!is_q && read_amax && !sub_mean) {
-    if (pdl_preload) {
-      if (use_4over6) LAUNCH_PACK_QK_PDL(false, true,  false, true, true);
-      else            LAUNCH_PACK_QK_PDL(false, false, false, true, true);
-    } else {
-      if (use_4over6) LAUNCH_PACK_QK_PDL(false, true,  false, true, false);
-      else            LAUNCH_PACK_QK_PDL(false, false, false, true, false);
+      if (pdl_preload) dispatch_pack_qk_u46<false, false, true, true >(X_rot, X_fp4, X_sf, s_or_amax, s_glob_out, mean_per_bh, BH, N_stride, N_pad, N_valid, use_4over6, stream);
+      else             dispatch_pack_qk_u46<false, false, true, false>(X_rot, X_fp4, X_sf, s_or_amax, s_glob_out, mean_per_bh, BH, N_stride, N_pad, N_valid, use_4over6, stream);
     }
   } else if (!is_q && !read_amax && sub_mean) {
-    if (use_4over6) LAUNCH_PACK_QK_PDL(false, true,  true, false, true);
-    else            LAUNCH_PACK_QK_PDL(false, false, true, false, true);
+    dispatch_pack_qk_u46<false, true, false, true>(X_rot, X_fp4, X_sf, s_or_amax, s_glob_out, mean_per_bh, BH, N_stride, N_pad, N_valid, use_4over6, stream);
   } else {
     launch_pack_qk_192(X_rot, X_fp4, X_sf, s_or_amax, mean_per_bh, BH, N_stride, N_pad, N_valid, is_q, use_4over6, stream);
   }
-#undef LAUNCH_PACK_QK_PDL
+}
+
+template <bool SUBM, bool RAMAX, bool PREL, bool ET>
+static void dispatch_pack_v_u46_vf(
+    const void* V_rot, void* V_fp4_t, void* V_sf_t, const float* s_or_amax, float* s_v_out,
+    const float* mu_tilde, int BH, int N_stride, int N_pad, int N_valid,
+    bool use_4over6, bool v_fold, cudaStream_t stream) {
+  dim3 grid(N_pad / 64, BH);
+  dim3 block(256);
+  auto run = [&](auto u46_tag, auto vf_tag) {
+    constexpr bool U46 = decltype(u46_tag)::value;
+    constexpr bool VF  = decltype(vf_tag)::value;
+    C10_CUDA_CHECK(launch_kernel_pdl(
+        pack_v_transposed_kernel<U46, SUBM, VF, RAMAX, PREL, ET>, grid, block, 0, stream,
+        reinterpret_cast<const __nv_bfloat16*>(V_rot),
+        reinterpret_cast<uint32_t*>(V_fp4_t),
+        reinterpret_cast<uint8_t*>(V_sf_t), s_or_amax, s_v_out,
+        SUBM ? mu_tilde : nullptr, N_stride, N_pad, N_valid));
+  };
+  if (v_fold) {
+    if (use_4over6) run(std::true_type{},  std::true_type{});
+    else            run(std::false_type{}, std::true_type{});
+  } else {
+    if (use_4over6) run(std::true_type{},  std::false_type{});
+    else            run(std::false_type{}, std::false_type{});
+  }
 }
 
 void launch_pack_v_transposed(
     const void* V_rot, void* V_fp4_t, void* V_sf_t, const float* s_glob,
     const float* mu_tilde,
     int BH, int N_stride, int N_pad, int N_valid, bool use_4over6, bool v_fold, cudaStream_t stream) {
-  dim3 grid(N_pad / 32, BH);
-  dim3 block(256);
-  const bool sub_mu = (mu_tilde != nullptr);
-#define LAUNCH_PACK_V(U46, SUBM, VF) \
-  launch_kernel_pdl( \
-      pack_v_transposed_kernel<U46, SUBM, VF, false, false>, grid, block, 0, stream, \
-      reinterpret_cast<const __nv_bfloat16*>(V_rot), \
-      reinterpret_cast<uint32_t*>(V_fp4_t), \
-      reinterpret_cast<uint8_t*>(V_sf_t), s_glob, static_cast<float*>(nullptr), SUBM ? mu_tilde : nullptr, N_stride, N_pad, N_valid)
-  if (v_fold) {
-    if (use_4over6) {
-      if (sub_mu) LAUNCH_PACK_V(true,  true,  true);
-      else        LAUNCH_PACK_V(true,  false, true);
-    } else {
-      if (sub_mu) LAUNCH_PACK_V(false, true,  true);
-      else        LAUNCH_PACK_V(false, false, true);
-    }
+  if (mu_tilde != nullptr) {
+    dispatch_pack_v_u46_vf<true,  false, false, false>(V_rot, V_fp4_t, V_sf_t, s_glob, nullptr, mu_tilde, BH, N_stride, N_pad, N_valid, use_4over6, v_fold, stream);
   } else {
-    if (use_4over6) {
-      if (sub_mu) LAUNCH_PACK_V(true,  true,  false);
-      else        LAUNCH_PACK_V(true,  false, false);
-    } else {
-      if (sub_mu) LAUNCH_PACK_V(false, true,  false);
-      else        LAUNCH_PACK_V(false, false, false);
-    }
+    dispatch_pack_v_u46_vf<false, false, false, false>(V_rot, V_fp4_t, V_sf_t, s_glob, nullptr, nullptr,  BH, N_stride, N_pad, N_valid, use_4over6, v_fold, stream);
   }
-#undef LAUNCH_PACK_V
 }
 
 void launch_pack_v_transposed_pdl(
@@ -524,50 +580,13 @@ void launch_pack_v_transposed_pdl(
     const float* mu_tilde,
     int BH, int N_stride, int N_pad, int N_valid, bool use_4over6, bool v_fold, bool early_trigger, bool pdl_preload,
     cudaStream_t stream) {
-  dim3 grid(N_pad / 32, BH);
-  dim3 block(256);
-#define LAUNCH_PACK_V_PDL(U46, VF, PREL, ET) \
-  launch_kernel_pdl( \
-      pack_v_transposed_kernel<U46, true, VF, true, PREL, ET>, grid, block, 0, stream, \
-      reinterpret_cast<const __nv_bfloat16*>(V_rot), \
-      reinterpret_cast<uint32_t*>(V_fp4_t), \
-      reinterpret_cast<uint8_t*>(V_sf_t), amax_v, s_v_out, mu_tilde, N_stride, N_pad, N_valid)
   if (!pdl_preload) {
-    if (early_trigger) {
-      if (v_fold) {
-        if (use_4over6) LAUNCH_PACK_V_PDL(true,  true,  false, true);
-        else            LAUNCH_PACK_V_PDL(false, true,  false, true);
-      } else {
-        if (use_4over6) LAUNCH_PACK_V_PDL(true,  false, false, true);
-        else            LAUNCH_PACK_V_PDL(false, false, false, true);
-      }
-    } else {
-      if (v_fold) {
-        if (use_4over6) LAUNCH_PACK_V_PDL(true,  true,  false, false);
-        else            LAUNCH_PACK_V_PDL(false, true,  false, false);
-      } else {
-        if (use_4over6) LAUNCH_PACK_V_PDL(true,  false, false, false);
-        else            LAUNCH_PACK_V_PDL(false, false, false, false);
-      }
-    }
-  } else if (early_trigger) {
-    if (v_fold) {
-      if (use_4over6) LAUNCH_PACK_V_PDL(true,  true,  true, true);
-      else            LAUNCH_PACK_V_PDL(false, true,  true, true);
-    } else {
-      if (use_4over6) LAUNCH_PACK_V_PDL(true,  false, true, true);
-      else            LAUNCH_PACK_V_PDL(false, false, true, true);
-    }
+    if (early_trigger) dispatch_pack_v_u46_vf<true, true, false, true >(V_rot, V_fp4_t, V_sf_t, amax_v, s_v_out, mu_tilde, BH, N_stride, N_pad, N_valid, use_4over6, v_fold, stream);
+    else               dispatch_pack_v_u46_vf<true, true, false, false>(V_rot, V_fp4_t, V_sf_t, amax_v, s_v_out, mu_tilde, BH, N_stride, N_pad, N_valid, use_4over6, v_fold, stream);
   } else {
-    if (v_fold) {
-      if (use_4over6) LAUNCH_PACK_V_PDL(true,  true,  true, false);
-      else            LAUNCH_PACK_V_PDL(false, true,  true, false);
-    } else {
-      if (use_4over6) LAUNCH_PACK_V_PDL(true,  false, true, false);
-      else            LAUNCH_PACK_V_PDL(false, false, true, false);
-    }
+    if (early_trigger) dispatch_pack_v_u46_vf<true, true, true,  true >(V_rot, V_fp4_t, V_sf_t, amax_v, s_v_out, mu_tilde, BH, N_stride, N_pad, N_valid, use_4over6, v_fold, stream);
+    else               dispatch_pack_v_u46_vf<true, true, true,  false>(V_rot, V_fp4_t, V_sf_t, amax_v, s_v_out, mu_tilde, BH, N_stride, N_pad, N_valid, use_4over6, v_fold, stream);
   }
-#undef LAUNCH_PACK_V_PDL
 }
 
 }  // namespace subfold

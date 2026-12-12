@@ -1,5 +1,7 @@
 """Build script for the SubFold-FP4 SM120 CUDA C++ extension."""
+
 from pathlib import Path
+
 import torch
 from torch.utils.cpp_extension import load
 

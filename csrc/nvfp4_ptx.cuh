@@ -30,22 +30,6 @@ __device__ __forceinline__ float2 bf16x2_to_f32x2_fast(__nv_bfloat162 b) {
   return make_float2(__uint_as_float(raw << 16), __uint_as_float(raw & 0xFFFF0000u));
 }
 
-// Convert 4 FP32 values (f0..f3) to 4 packed E2M1 (4-bit) nibbles in uint16_t.
-__device__ __forceinline__ uint16_t cvt_f32x4_to_e2m1x4(
-    float f0, float f1, float f2, float f3) {
-  uint16_t out;
-  asm(
-      "{\n"
-      ".reg .b8 byte0, byte1;\n"
-      "cvt.rn.satfinite.e2m1x2.f32 byte0, %2, %1;\n"
-      "cvt.rn.satfinite.e2m1x2.f32 byte1, %4, %3;\n"
-      "mov.b16 %0, {byte0, byte1};\n"
-      "}\n"
-      : "=h"(out)
-      : "f"(f0), "f"(f1), "f"(f2), "f"(f3));
-  return out;
-}
-
 // Convert 8 FP32 values (f0..f7) to 8 packed E2M1 (4-bit) nibbles in uint32_t.
 __device__ __forceinline__ uint32_t cvt_f32x8_to_e2m1x8(
     float f0, float f1, float f2, float f3,
@@ -158,38 +142,6 @@ __device__ __forceinline__ float ptx_exp2(float x) {
   return y;
 }
 
-// Blackwell SM120 2x-throughput packed FP16x2 exp2 (ex2.approx.f16x2)!
-// Input float2 x in (-inf, 11.4] -> output __half2 2^x in [0, 2688] with 10-bit precision (>60 dB).
-__device__ __forceinline__ __half2 ptx_exp2_h2(float x0, float x1) {
-  __half2 h = __floats2half2_rn(x0, x1);
-  uint32_t out_u32;
-  asm("ex2.approx.f16x2 %0, %1;"
-      : "=r"(out_u32)
-      : "r"(*reinterpret_cast<const uint32_t*>(&h)));
-  return *reinterpret_cast<const __half2*>(&out_u32);
-}
-
-__device__ __forceinline__ float2 ptx_exp2_f16x2(float2 x) {
-  return __half22float2(ptx_exp2_h2(x.x, x.y));
-}
-
-// Convert 4 __half2 (8 FP16 values in [0, 6]) directly to 8 packed E2M1 nibbles in uint32_t.
-__device__ __forceinline__ uint32_t cvt_h2x4_to_e2m1x8(
-    __half2 h0, __half2 h1, __half2 h2, __half2 h3) {
-  float2 f0 = __half22float2(h0);
-  float2 f1 = __half22float2(h1);
-  float2 f2 = __half22float2(h2);
-  float2 f3 = __half22float2(h3);
-  return cvt_f32x8_to_e2m1x8(f0.x, f0.y, f1.x, f1.y, f2.x, f2.y, f3.x, f3.y);
-}
-
-// Fast packed FP16x2 sum of 4 __half2 values (3 HADD2 -> 1 H2F -> 1 FADD).
-__device__ __forceinline__ float sum_h2x4(__half2 h0, __half2 h1, __half2 h2, __half2 h3) {
-  __half2 s = __hadd2(__hadd2(h0, h1), __hadd2(h2, h3));
-  float2 sf = __half22float2(s);
-  return sf.x + sf.y;
-}
-
 // ============================================================================
 // SM120 TMA (1D Bulk Copy), mbarrier, setmaxnreg & ldmatrix Primitives
 // ============================================================================
@@ -220,6 +172,31 @@ __device__ __forceinline__ void mbarrier_wait(uint64_t* mbar, uint32_t phase) {
       :: "r"(addr), "r"(phase));
 }
 
+__device__ __forceinline__ void mbarrier_wait_2(
+    uint64_t* mbar0, uint32_t ph0,
+    uint64_t* mbar1, uint32_t ph1) {
+  uint32_t a0 = static_cast<uint32_t>(__cvta_generic_to_shared(mbar0));
+  uint32_t a1 = static_cast<uint32_t>(__cvta_generic_to_shared(mbar1));
+  asm volatile(
+      "{\n"
+      ".reg .pred p0, p1;\n"
+      "mbarrier.try_wait.parity.shared::cta.b64 p0, [%0], %1;\n"
+      "mbarrier.try_wait.parity.shared::cta.b64 p1, [%2], %3;\n"
+      "@!p0 bra.uni SLOW0_%=;\n"
+      "@!p1 bra.uni SLOW1_%=;\n"
+      "bra.uni DONE_%=;\n"
+      "SLOW0_%=:\n"
+      "mbarrier.try_wait.parity.shared::cta.b64 p0, [%0], %1, 0x989680;\n"
+      "@!p0 bra.uni SLOW0_%=;\n"
+      "@p1 bra.uni DONE_%=;\n"
+      "SLOW1_%=:\n"
+      "mbarrier.try_wait.parity.shared::cta.b64 p1, [%2], %3, 0x989680;\n"
+      "@!p1 bra.uni SLOW1_%=;\n"
+      "DONE_%=:\n"
+      "}\n"
+      :: "r"(a0), "r"(ph0), "r"(a1), "r"(ph1) : "memory");
+}
+
 __device__ __forceinline__ void tma_load_1d(
     void* smem_ptr, const void* gmem_ptr, uint64_t* mbar, uint32_t bytes) {
   uint32_t s_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
@@ -227,21 +204,6 @@ __device__ __forceinline__ void tma_load_1d(
   asm volatile(
       "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];\n"
       :: "r"(s_addr), "l"(gmem_ptr), "r"(bytes), "r"(m_addr) : "memory");
-}
-
-__device__ __forceinline__ uint64_t create_l2_evict_last_policy() {
-  uint64_t policy;
-  asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;\n" : "=l"(policy));
-  return policy;
-}
-
-__device__ __forceinline__ void tma_load_1d_l2_keep(
-    void* smem_ptr, const void* gmem_ptr, uint64_t* mbar, uint32_t bytes, uint64_t cache_policy) {
-  uint32_t s_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-  uint32_t m_addr = static_cast<uint32_t>(__cvta_generic_to_shared(mbar));
-  asm volatile(
-      "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], %2, [%3], %4;\n"
-      :: "r"(s_addr), "l"(gmem_ptr), "r"(bytes), "r"(m_addr), "l"(cache_policy) : "memory");
 }
 
 template <uint32_t N_REGS>
@@ -254,26 +216,12 @@ __device__ __forceinline__ void warpgroup_reg_alloc() {
   asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;\n" :: "n"(N_REGS));
 }
 
-__device__ __forceinline__ bool elect_one_sync() {
-  uint32_t pred = 0;
-  asm volatile(
-      "{\n"
-      ".reg .pred p;\n"
-      "elect.sync _|p, 0xffffffff;\n"
-      "selp.u32 %0, 1, 0, p;\n"
-      "}\n"
-      : "=r"(pred));
-  return pred != 0;
+__device__ __forceinline__ void bar_sync_64(uint32_t bar_id) {
+  asm volatile("bar.sync %0, 64;\n" :: "r"(bar_id));
 }
 
-template <int BAR_ID, int N_THREADS>
-__device__ __forceinline__ void bar_sync_named() {
-  asm volatile("bar.sync %0, %1;\n" :: "n"(BAR_ID), "n"(N_THREADS));
-}
-
-template <int BAR_ID, int N_THREADS>
-__device__ __forceinline__ void bar_arrive_named() {
-  asm volatile("bar.arrive %0, %1;\n" :: "n"(BAR_ID), "n"(N_THREADS));
+__device__ __forceinline__ void bar_arrive_64(uint32_t bar_id) {
+  asm volatile("bar.arrive %0, 64;\n" :: "r"(bar_id));
 }
 
 // ============================================================================
@@ -341,6 +289,21 @@ __device__ __forceinline__ void ldmatrix_x4(
       "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
       : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
       : "r"(smem_addr));
+}
+
+__device__ __forceinline__ void ldmatrix_x4_raw(
+    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3,
+    uint32_t smem_addr) {
+  asm volatile(
+      "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+      : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+      : "r"(smem_addr));
+}
+
+__device__ __forceinline__ uint32_t lds_u32_raw(uint32_t smem_addr) {
+  uint32_t v;
+  asm volatile("ld.shared.u32 %0, [%1];\n" : "=r"(v) : "r"(smem_addr));
+  return v;
 }
 
 __device__ __forceinline__ void ldmatrix_x4_trans(
@@ -417,27 +380,31 @@ __device__ __forceinline__ void mma_nvfp4_m16n8k64(
         "r"(sfb), "h"(bidB), "h"(tidB));
 }
 
+template <bool ZERO_ACC = false>
+__device__ __forceinline__ void mma_nvfp4_4x(
+    float2* __restrict__ acc_hi, float2* __restrict__ acc_lo,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t c0, uint32_t c1, uint32_t c2, uint32_t c3,
+    uint32_t c4, uint32_t c5, uint32_t c6, uint32_t c7,
+    uint32_t sfa, uint32_t sfb) {
+  if constexpr (ZERO_ACC) {
+    mma_nvfp4_m16n8k64<0>(acc_hi[0].x, acc_hi[0].y, acc_lo[0].x, acc_lo[0].y, a0, a1, a2, a3, c0, c1, 0.0f, 0.0f, 0.0f, 0.0f, sfa, sfb);
+    mma_nvfp4_m16n8k64<1>(acc_hi[1].x, acc_hi[1].y, acc_lo[1].x, acc_lo[1].y, a0, a1, a2, a3, c2, c3, 0.0f, 0.0f, 0.0f, 0.0f, sfa, sfb);
+    mma_nvfp4_m16n8k64<2>(acc_hi[2].x, acc_hi[2].y, acc_lo[2].x, acc_lo[2].y, a0, a1, a2, a3, c4, c5, 0.0f, 0.0f, 0.0f, 0.0f, sfa, sfb);
+    mma_nvfp4_m16n8k64<3>(acc_hi[3].x, acc_hi[3].y, acc_lo[3].x, acc_lo[3].y, a0, a1, a2, a3, c6, c7, 0.0f, 0.0f, 0.0f, 0.0f, sfa, sfb);
+  } else {
+    mma_nvfp4_m16n8k64<0>(acc_hi[0].x, acc_hi[0].y, acc_lo[0].x, acc_lo[0].y, a0, a1, a2, a3, c0, c1, acc_hi[0].x, acc_hi[0].y, acc_lo[0].x, acc_lo[0].y, sfa, sfb);
+    mma_nvfp4_m16n8k64<1>(acc_hi[1].x, acc_hi[1].y, acc_lo[1].x, acc_lo[1].y, a0, a1, a2, a3, c2, c3, acc_hi[1].x, acc_hi[1].y, acc_lo[1].x, acc_lo[1].y, sfa, sfb);
+    mma_nvfp4_m16n8k64<2>(acc_hi[2].x, acc_hi[2].y, acc_lo[2].x, acc_lo[2].y, a0, a1, a2, a3, c4, c5, acc_hi[2].x, acc_hi[2].y, acc_lo[2].x, acc_lo[2].y, sfa, sfb);
+    mma_nvfp4_m16n8k64<3>(acc_hi[3].x, acc_hi[3].y, acc_lo[3].x, acc_lo[3].y, a0, a1, a2, a3, c6, c7, acc_hi[3].x, acc_hi[3].y, acc_lo[3].x, acc_lo[3].y, sfa, sfb);
+  }
+}
+
 // 4-thread quad sum reduction (within lanes {4*g, 4*g+1, 4*g+2, 4*g+3})
 __device__ __forceinline__ float quad_reduce_sum(float v) {
   v += __shfl_xor_sync(0xffffffff, v, 1);
   v += __shfl_xor_sync(0xffffffff, v, 2);
   return v;
-}
-
-// 4-thread quad (max, argmax) reduction with deterministic first-index tie-breaking
-__device__ __forceinline__ void quad_reduce_max_argmax(float& val, int& idx) {
-  float o_val = __shfl_xor_sync(0xffffffff, val, 1);
-  int   o_idx = __shfl_xor_sync(0xffffffff, idx, 1);
-  if (o_val > val || (o_val == val && o_idx < idx)) {
-    val = o_val;
-    idx = o_idx;
-  }
-  o_val = __shfl_xor_sync(0xffffffff, val, 2);
-  o_idx = __shfl_xor_sync(0xffffffff, idx, 2);
-  if (o_val > val || (o_val == val && o_idx < idx)) {
-    val = o_val;
-    idx = o_idx;
-  }
 }
 
 // Fast zero-transpose online P quantization for a PAIR of 16-element groups

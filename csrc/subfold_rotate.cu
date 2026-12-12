@@ -1,5 +1,7 @@
 #include "nvfp4_ptx.cuh"
 #include "subfold_kernels.cuh"
+#include <atomic>
+#include <c10/cuda/CUDAException.h>
 #include <cuda_bf16.h>
 #include <math.h>
 
@@ -40,7 +42,8 @@ __global__ void __launch_bounds__(256, 2) bmm_rot128_stats_kernel(
     float* __restrict__ mu_tilde,                 // [BH, T, 128] (MODE 2)
     int N_valid,
     int T,
-    int wait_prior_pdl) {
+    int wait_prior_pdl,
+    int k_mean_nchunks = 0) {
   extern __shared__ uint8_t smem_raw[];
   BmmRot128Smem& sm = *reinterpret_cast<BmmRot128Smem*>(smem_raw);
   static_assert(sizeof(sm.red) <= sizeof(sm.sA[0]), "sm.red must fit inside sA[0]!");
@@ -77,10 +80,25 @@ __global__ void __launch_bounds__(256, 2) bmm_rot128_stats_kernel(
   cp_async_wait<0>();
   __syncthreads();
   if constexpr (MODE == 1) {
+    // wait_prior_pdl == 2: wait for per-chunk mean_dim1_partials_kernel (after W_qk load overlaps!)
+    if (wait_prior_pdl == 2) {
+      pdl_wait();
+    }
     // Compute exact FP32 -k_mean_rot = -(k_mean_raw @ W) once per CTA before tile loop!
-    // Subtracting in FP32 accumulator before BF16 store prevents BF16 rounding noise on high-DC heads!
+    // When k_mean_nchunks > 0, k_mean_raw points directly to mean_dim1_partials [BH, k_mean_nchunks, 128]
+    // (eliminating finalize_mean_dim1_f32_kernel launch and extra PDL hop!).
     if (tid < 128) {
-      sm.red.w_sum[0][tid] = ld_global_ordered_f32(&k_mean_raw[size_t(bh) * 128 + tid]);
+      if (k_mean_nchunks > 0) {
+        const float* p_bh = k_mean_raw + size_t(bh) * k_mean_nchunks * 128 + tid;
+        float sum = 0.0f;
+        #pragma unroll 4
+        for (int ch = 0; ch < k_mean_nchunks; ++ch) {
+          sum += ld_global_ordered_f32(&p_bh[size_t(ch) * 128]);
+        }
+        sm.red.w_sum[0][tid] = sum / float(N_valid > 0 ? N_valid : 1);
+      } else {
+        sm.red.w_sum[0][tid] = ld_global_ordered_f32(&k_mean_raw[size_t(bh) * 128 + tid]);
+      }
     }
     __syncthreads();
     if (tid < 128) {
@@ -101,12 +119,15 @@ __global__ void __launch_bounds__(256, 2) bmm_rot128_stats_kernel(
     pdl_wait();
   }
 
-  // Helper: issue cp.async of 128 x 32 BF16 slice (stage_k in 0..3) into sm.sA[buf]
+  // Warp-private sA load: warp `wid` loads its OWN 16 rows (wid*16 .. wid*16+15) ->
+  // ZERO cross-warp dependency on sA -> eliminates ALL 7-8 __syncthreads() per tile!
+  // For MODE 0/1, cross-tile cp.async pipeline overlaps next tile's ks=0 with ks=3 MMA + epilogue.
+  constexpr bool XPIPE = (MODE == 0 || MODE == 1);
   auto load_a_stage = [&](int blk_base, int stage_k, int buf) __attribute__((always_inline)) {
-    const int c   = tid & 3;         // 0..3
-    const int r0  = tid >> 2;        // 0..63
-    const int r1  = r0 + 64;         // 64..127
-    const int k_c = stage_k * 4 + c; // 0..15 uint4 col in X
+    const int c   = tid & 3;               // 0..3
+    const int r0  = wid * 16 + (lane >> 2);// warp-private rows 0..7
+    const int r1  = r0 + 8;                // warp-private rows 8..15
+    const int k_c = stage_k * 4 + c;       // 0..15 uint4 col in X
     const int g0  = blk_base + r0;
     const int g1  = blk_base + r1;
     cp_async_cg_16_z(&sm.sA[buf][r0][c ^ ((r0 >> 1) & 3)],
@@ -128,11 +149,17 @@ __global__ void __launch_bounds__(256, 2) bmm_rot128_stats_kernel(
   const int wt_n_off = ((lane >> 4) & 1) * 8 + (lane & 7);
   const int wt_c_off = (lane >> 3) & 1;
 
+  if constexpr (XPIPE) {
+    if (chunk < T) load_a_stage(chunk * 128, 0, 0);
+  }
+
   for (int blk = chunk; blk < T; blk += nchunks) {
     const int blk_base = blk * 128;
 
-    // Prologue: load K stage 0 into buf 0
-    load_a_stage(blk_base, 0, 0);
+    // Prologue: load K stage 0 into buf 0 (already in flight when XPIPE)
+    if constexpr (!XPIPE) {
+      load_a_stage(blk_base, 0, 0);
+    }
 
     float acc[16][4];
     if constexpr (MODE == 1) {
@@ -157,9 +184,18 @@ __global__ void __launch_bounds__(256, 2) bmm_rot128_stats_kernel(
         load_a_stage(blk_base, ks + 1, nxt_buf);
         cp_async_wait<1>();
       } else {
-        cp_async_wait<0>();
+        if constexpr (XPIPE) {
+          if (blk + nchunks < T) {
+            load_a_stage((blk + nchunks) * 128, 0, 0);
+            cp_async_wait<1>();
+          } else {
+            cp_async_wait<0>();
+          }
+        } else {
+          cp_async_wait<0>();
+        }
       }
-      __syncthreads();
+      __syncwarp();
 
       // 2 K-substeps of 16 per 32-col stage
       #pragma unroll
@@ -220,7 +256,7 @@ __global__ void __launch_bounds__(256, 2) bmm_rot128_stats_kernel(
           }
         }
       }
-      if (ks + 1 < 4) __syncthreads();
+      if (ks + 1 < 4) __syncwarp();
     }
 
     // Epilogue: convert acc[16][4] -> BF16x2, store Y coalesced (uint4 via 4-lane SHFL), update stats!
@@ -241,7 +277,7 @@ __global__ void __launch_bounds__(256, 2) bmm_rot128_stats_kernel(
     // Allows W_qk + first K-tile MMA to overlap completely with prior pack kernel's quantization!
     // When wait_prior_pdl == 0 (e.g. MODE 2 writing disjoint V_rot_alloc), zero stall!
     if constexpr (MODE != 3) {
-      if (wait_prior_pdl && blk == chunk) {
+      if (wait_prior_pdl == 1 && blk == chunk) {
         pdl_wait();
       }
     }
@@ -267,7 +303,14 @@ __global__ void __launch_bounds__(256, 2) bmm_rot128_stats_kernel(
         uint32_t w2 = (qid == 0) ? t2 : ((qid == 1) ? t3 : ((qid == 2) ? t0 : t1));
         uint32_t w3 = (qid == 0) ? t3 : ((qid == 1) ? t2 : ((qid == 2) ? t1 : t0));
         if (valid) {
-          Y_bh[size_t(row_idx) * 16 + q * 4 + qid] = make_uint4(w0, w1, w2, w3);
+          uint4* dst_u4 = &Y_bh[size_t(row_idx) * 16 + q * 4 + qid];
+          if constexpr (MODE == 3) {
+            // MODE 3 writes final attention output: streaming store (evict-first) keeps O_128 hot in L2!
+            asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};\n"
+                         :: "l"(dst_u4), "r"(w0), "r"(w1), "r"(w2), "r"(w3) : "memory");
+          } else {
+            *dst_u4 = make_uint4(w0, w1, w2, w3);
+          }
         }
       }
     };
@@ -275,18 +318,17 @@ __global__ void __launch_bounds__(256, 2) bmm_rot128_stats_kernel(
     store_row_u4(r1, v1, b1_arr);
 
     if constexpr (MODE == 3) {
-      if (blk + nchunks < T) __syncthreads();
+      // Warp-private sA: zero inter-tile __syncthreads()!
     } else if constexpr (MODE == 0 || MODE == 1) {
       #pragma unroll
       for (int nt = 0; nt < 16; ++nt) {
         q_amax2 = __hmax2(q_amax2, __habs2(b0_arr[nt]));
         q_amax2 = __hmax2(q_amax2, __habs2(b1_arr[nt]));
       }
-      if (blk + nchunks < T) __syncthreads();
     } else {
       // MODE == 2 (V_BLOCK128_MU_AMAX):
-      // sm.red aliases sA[0] (8 KB), which was ALREADY freed after ks==2's __syncthreads()!
-      // -> ZERO __syncthreads() needed before writing sm.red!
+      // Warps finished ks==3 independently -> 1 CTA sync before reusing sA[0] as sm.red!
+      __syncthreads();
       #pragma unroll
       for (int nt = 0; nt < 16; ++nt) {
         float2 f0 = bf16x2_to_f32x2_fast(b0_arr[nt]);
@@ -383,117 +425,95 @@ __global__ void __launch_bounds__(256, 2) bmm_rot128_stats_kernel(
   }
 }
 
-void launch_bmm_rot128_q_amax(
-    const void* X, const void* W, void* Y, float* amax_q,
-    int BH, int N_valid, int wait_prior_pdl, cudaStream_t stream) {
-  int T = (N_valid + 127) / 128;
+static int default_rot128_nchunks(int BH, int T) {
+  if (BH <= 0) BH = 1;
   // Exact 1-wave fit (2 CTAs/SM x 188 SMs = 376 CTAs -> floor(376/BH) avoids 8-CTA wave tail!)
   int nchunks = 376 / BH;
   if (nchunks > T) nchunks = T;
   if (nchunks < 1) nchunks = 1;
+  return nchunks;
+}
+
+template <int MODE>
+static void launch_bmm_rot128_impl(
+    const void* X, const void* W, void* Y,
+    float* amax_out, const float* k_mean_raw, float* mu_tilde,
+    int BH, int N_valid, int T, int nchunks, int wait_prior_pdl, int k_mean_nchunks,
+    cudaStream_t stream) {
   constexpr size_t smem_bytes = sizeof(BmmRot128Smem);
-  static bool attr_set = false;
-  if (!attr_set) {
-    cudaFuncSetAttribute(bmm_rot128_stats_kernel<0>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
-    attr_set = true;
+  int device = 0;
+  C10_CUDA_CHECK(cudaGetDevice(&device));
+  static std::atomic<uint64_t> configured_mask{0};
+  const uint64_t dev_bit = (device >= 0 && device < 64) ? (uint64_t(1) << device) : 0;
+  if (dev_bit == 0 || (configured_mask.load(std::memory_order_acquire) & dev_bit) == 0) {
+    C10_CUDA_CHECK(cudaFuncSetAttribute(
+        bmm_rot128_stats_kernel<MODE>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes));
+    if (dev_bit != 0) configured_mask.fetch_or(dev_bit, std::memory_order_release);
   }
-  launch_kernel_pdl(
-      bmm_rot128_stats_kernel<0>, dim3(BH, nchunks), dim3(256), smem_bytes, stream,
+  C10_CUDA_CHECK(launch_kernel_pdl(
+      bmm_rot128_stats_kernel<MODE>, dim3(BH, nchunks), dim3(256), smem_bytes, stream,
       reinterpret_cast<const __nv_bfloat16*>(X),
       reinterpret_cast<const __nv_bfloat16*>(W),
       reinterpret_cast<__nv_bfloat16*>(Y),
-      reinterpret_cast<uint32_t*>(amax_q),
-      static_cast<const float*>(nullptr),
-      static_cast<float*>(nullptr), N_valid, T, wait_prior_pdl);
+      reinterpret_cast<uint32_t*>(amax_out),
+      k_mean_raw, mu_tilde, N_valid, T, wait_prior_pdl, k_mean_nchunks));
+}
+
+void launch_bmm_rot128_q_amax(
+    const void* X, const void* W, void* Y, float* amax_q,
+    int BH, int N_valid, int wait_prior_pdl, cudaStream_t stream) {
+  int T = (N_valid + 127) / 128;
+  launch_bmm_rot128_impl<0>(X, W, Y, amax_q, nullptr, nullptr,
+                            BH, N_valid, T, default_rot128_nchunks(BH, T), wait_prior_pdl, 0, stream);
 }
 
 void launch_bmm_rot128_k_centered_amax(
     const void* X, const void* W, void* Y,
     float* amax_k, const float* k_mean_raw,
-    int BH, int N_valid, int wait_prior_pdl, cudaStream_t stream) {
+    int BH, int N_valid, int wait_prior_pdl, cudaStream_t stream,
+    int k_mean_nchunks) {
   int T = (N_valid + 127) / 128;
-  int nchunks = 376 / BH;
-  if (nchunks > T) nchunks = T;
-  if (nchunks < 1) nchunks = 1;
-  constexpr size_t smem_bytes = sizeof(BmmRot128Smem);
-  static bool attr_set = false;
-  if (!attr_set) {
-    cudaFuncSetAttribute(bmm_rot128_stats_kernel<1>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
-    attr_set = true;
-  }
-  launch_kernel_pdl(
-      bmm_rot128_stats_kernel<1>, dim3(BH, nchunks), dim3(256), smem_bytes, stream,
-      reinterpret_cast<const __nv_bfloat16*>(X),
-      reinterpret_cast<const __nv_bfloat16*>(W),
-      reinterpret_cast<__nv_bfloat16*>(Y),
-      reinterpret_cast<uint32_t*>(amax_k),
-      k_mean_raw,
-      static_cast<float*>(nullptr), N_valid, T, wait_prior_pdl);
+  launch_bmm_rot128_impl<1>(X, W, Y, amax_k, k_mean_raw, nullptr,
+                            BH, N_valid, T, default_rot128_nchunks(BH, T), wait_prior_pdl, k_mean_nchunks, stream);
 }
 
 void launch_bmm_rot128_v_stats(
     const void* X, const void* W, void* Y, float* mu_tilde, float* amax_v,
     int BH, int N_valid, int wait_prior_pdl, cudaStream_t stream) {
   int T = (N_valid + 127) / 128;
-  int nchunks = 376 / BH;
-  if (nchunks > T) nchunks = T;
-  if (nchunks < 1) nchunks = 1;
-  constexpr size_t smem_bytes = sizeof(BmmRot128Smem);
-  static bool attr_set = false;
-  if (!attr_set) {
-    cudaFuncSetAttribute(bmm_rot128_stats_kernel<2>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
-    attr_set = true;
-  }
-  launch_kernel_pdl(
-      bmm_rot128_stats_kernel<2>, dim3(BH, nchunks), dim3(256), smem_bytes, stream,
-      reinterpret_cast<const __nv_bfloat16*>(X),
-      reinterpret_cast<const __nv_bfloat16*>(W),
-      reinterpret_cast<__nv_bfloat16*>(Y),
-      reinterpret_cast<uint32_t*>(amax_v),
-      static_cast<const float*>(nullptr),
-      mu_tilde, N_valid, T, wait_prior_pdl);
+  launch_bmm_rot128_impl<2>(X, W, Y, amax_v, nullptr, mu_tilde,
+                            BH, N_valid, T, default_rot128_nchunks(BH, T), wait_prior_pdl, 0, stream);
 }
 
 void launch_bmm_rot128_wt(
     const void* X, const void* W, void* Y,
     int BH, int N_valid, cudaStream_t stream) {
   int T = (N_valid + 127) / 128;
-  // Pick wave count w in 1..4 maximizing SM utilization (376 CTAs/wave) while keeping >=8 tiles/CTA for w>1
-  int best_nc = 376 / BH;
-  if (best_nc > T) best_nc = T;
-  if (best_nc < 1) best_nc = 1;
-  float best_eff = float(BH * best_nc) / float(((BH * best_nc + 375) / 376) * 376);
-  for (int w = 2; w <= 4; ++w) {
-    int nc = (376 * w) / BH;
-    if (nc > T) nc = T;
-    if (nc < 1 || (T / nc) < 8) continue;
-    int total_ctas = BH * nc;
-    int waves = (total_ctas + 375) / 376;
-    float eff = float(total_ctas) / float(waves * 376);
-    if (eff > best_eff + 0.03f) {
-      best_eff = eff;
-      best_nc = nc;
+  // For medium-T, multi-head L2-hot OutRot (e.g. Flux3/ZImg/H3Img rV=32: BH>=20, 64<=T<=256),
+  // 4 full waves (376*4/BH) eliminates single-wave per-CTA tile tail overhang while keeping >=2 tiles/CTA.
+  // Otherwise pick wave count w in 1..4 maximizing SM utilization with >=8 tiles/CTA.
+  int best_nc = default_rot128_nchunks(BH, T);
+  int nc4 = (376 * 4) / BH;
+  if (BH >= 20 && T >= 64 && T <= 256 && nc4 <= T && nc4 >= 1 && (T / nc4) >= 2) {
+    best_nc = nc4;
+  } else {
+    float best_eff = float(BH * best_nc) / float(((BH * best_nc + 375) / 376) * 376);
+    for (int w = 2; w <= 4; ++w) {
+      int nc = (376 * w) / BH;
+      if (nc > T) nc = T;
+      if (nc < 1 || (T / nc) < 8) continue;
+      int total_ctas = BH * nc;
+      int waves = (total_ctas + 375) / 376;
+      float eff = float(total_ctas) / float(waves * 376);
+      if (eff > best_eff + 0.03f) {
+        best_eff = eff;
+        best_nc = nc;
+      }
     }
   }
-  int nchunks = best_nc;
-  constexpr size_t smem_bytes = sizeof(BmmRot128Smem);
-  static bool attr_set = false;
-  if (!attr_set) {
-    cudaFuncSetAttribute(bmm_rot128_stats_kernel<3>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
-    attr_set = true;
-  }
-  launch_kernel_pdl(
-      bmm_rot128_stats_kernel<3>, dim3(BH, nchunks), dim3(256), smem_bytes, stream,
-      reinterpret_cast<const __nv_bfloat16*>(X),
-      reinterpret_cast<const __nv_bfloat16*>(W),
-      reinterpret_cast<__nv_bfloat16*>(Y),
-      static_cast<uint32_t*>(nullptr),
-      static_cast<const float*>(nullptr),
-      static_cast<float*>(nullptr), N_valid, T, 1);
+  launch_bmm_rot128_impl<3>(X, W, Y, nullptr, nullptr, nullptr,
+                            BH, N_valid, T, best_nc, 1, 0, stream);
 }
 
 }  // namespace subfold

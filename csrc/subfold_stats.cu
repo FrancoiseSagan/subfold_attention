@@ -1,5 +1,6 @@
 #include "nvfp4_ptx.cuh"
 #include "subfold_kernels.cuh"
+#include <c10/cuda/CUDAException.h>
 #include <cuda_bf16.h>
 #include <math.h>
 
@@ -510,7 +511,9 @@ __global__ void qk_centered_sglob_and_bk_kernel(
 
   float qa = 0.0f, ka = 0.0f;
   int stride = nchunks * 16;
-  int N_loop = (N_q_valid > N_k_pad) ? N_q_valid : N_k_pad;
+  // Round up to a multiple of 16 so both row_grp halves of every warp remain
+  // convergent through the 16-lane __shfl_xor_sync(0xffffffff, ...) below.
+  int N_loop = (((N_q_valid > N_k_pad) ? N_q_valid : N_k_pad) + 15) & ~15;
   for (int r = chunk * 16 + row_grp; r < N_loop; r += stride) {
     if (r < N_q_valid) {
       uint4 qv = Q_bh[size_t(r) * 16 + col_vec];
@@ -571,6 +574,29 @@ __global__ void qk_centered_sglob_and_bk_kernel(
 // ============================================================================
 // High-Occupancy 1-Pass uint4 (16B) Coalesced Block-128 Centering (BF16)
 // ============================================================================
+__device__ __forceinline__ void block128_reduce_sum_to_mean(
+    float sum[8], float mean[8], float s_sum[8][128], int row_grp, int col_vec) {
+  #pragma unroll
+  for (int c = 0; c < 8; ++c) {
+    sum[c] += __shfl_xor_sync(0xffffffff, sum[c], 16);
+  }
+  if ((row_grp & 1) == 0) {
+    int slot = row_grp >> 1;
+    #pragma unroll
+    for (int c = 0; c < 8; ++c) {
+      s_sum[slot][col_vec * 8 + c] = sum[c];
+    }
+  }
+  __syncthreads();
+  #pragma unroll
+  for (int c = 0; c < 8; ++c) {
+    int col = col_vec * 8 + c;
+    float s = (s_sum[0][col] + s_sum[1][col]) + (s_sum[2][col] + s_sum[3][col])
+            + (s_sum[4][col] + s_sum[5][col]) + (s_sum[6][col] + s_sum[7][col]);
+    mean[c] = s * (1.0f / 128.0f);
+  }
+}
+
 __global__ void block128_center_kernel(
     const __nv_bfloat16* __restrict__ X,
     __nv_bfloat16* __restrict__ X_c,
@@ -603,29 +629,9 @@ __global__ void block128_center_kernel(
     }
   }
 
-  #pragma unroll
-  for (int c = 0; c < 8; ++c) {
-    sum[c] += __shfl_xor_sync(0xffffffff, sum[c], 16);
-  }
-
   __shared__ float s_sum[8][128];
-  if ((row_grp & 1) == 0) {
-    int slot = row_grp >> 1;
-    #pragma unroll
-    for (int c = 0; c < 8; ++c) {
-      s_sum[slot][col_vec * 8 + c] = sum[c];
-    }
-  }
-  __syncthreads();
-
   float mean[8];
-  #pragma unroll
-  for (int c = 0; c < 8; ++c) {
-    int col = col_vec * 8 + c;
-    float s = (s_sum[0][col] + s_sum[1][col]) + (s_sum[2][col] + s_sum[3][col])
-            + (s_sum[4][col] + s_sum[5][col]) + (s_sum[6][col] + s_sum[7][col]);
-    mean[c] = s * (1.0f / 128.0f);
-  }
+  block128_reduce_sum_to_mean(sum, mean, s_sum, row_grp, col_vec);
 
   if (row_grp == 0) {
     uint4 m_u4;
@@ -700,29 +706,9 @@ __global__ void block128_center_f32_sglob_kernel(
     }
   }
 
-  #pragma unroll
-  for (int c = 0; c < 8; ++c) {
-    sum[c] += __shfl_xor_sync(0xffffffff, sum[c], 16);
-  }
-
   __shared__ float s_sum[8][128];
-  if ((row_grp & 1) == 0) {
-    int slot = row_grp >> 1;
-    #pragma unroll
-    for (int c = 0; c < 8; ++c) {
-      s_sum[slot][col_vec * 8 + c] = sum[c];
-    }
-  }
-  __syncthreads();
-
   float mean[8];
-  #pragma unroll
-  for (int c = 0; c < 8; ++c) {
-    int col = col_vec * 8 + c;
-    float s = (s_sum[0][col] + s_sum[1][col]) + (s_sum[2][col] + s_sum[3][col])
-            + (s_sum[4][col] + s_sum[5][col]) + (s_sum[6][col] + s_sum[7][col]);
-    mean[c] = s * (1.0f / 128.0f);
-  }
+  block128_reduce_sum_to_mean(sum, mean, s_sum, row_grp, col_vec);
 
   if (row_grp == 0) {
     float4* mu_f4 = reinterpret_cast<float4*>(mu_tilde + (size_t(bh) * T + blk) * 128);
@@ -840,6 +826,8 @@ __global__ void mean_dim1_partials_kernel(
       part_sum[base + col] = s;
     }
   }
+  // Transitive PDL safety: wait for prior kernel (e.g. pack_qk reading rot_buf) before triggering finalize -> bmm_rot128<1>
+  pdl_wait();
   pdl_trigger();
 }
 
@@ -880,23 +868,31 @@ __global__ void finalize_mean_dim1_f32_kernel(
 void launch_fast_mean_dim1_bf16(
     const void* X, void* mean_out, float* part_sum,
     int BH, int N, int nchunks, cudaStream_t stream) {
-  launch_kernel_pdl(
+  C10_CUDA_CHECK(launch_kernel_pdl(
       mean_dim1_partials_kernel, dim3(BH, nchunks), dim3(256), 0, stream,
-      reinterpret_cast<const uint4*>(X), part_sum, N);
-  launch_kernel_pdl(
+      reinterpret_cast<const uint4*>(X), part_sum, N));
+  C10_CUDA_CHECK(launch_kernel_pdl(
       finalize_mean_dim1_bf16_kernel, dim3(BH), dim3(128), 0, stream,
-      part_sum, reinterpret_cast<__nv_bfloat16*>(mean_out), nchunks, N);
+      part_sum, reinterpret_cast<__nv_bfloat16*>(mean_out), nchunks, N));
 }
 
 void launch_fast_mean_dim1_f32(
     const void* X, float* mean_out, float* part_sum,
     int BH, int N, int nchunks, cudaStream_t stream) {
-  launch_kernel_pdl(
+  C10_CUDA_CHECK(launch_kernel_pdl(
       mean_dim1_partials_kernel, dim3(BH, nchunks), dim3(256), 0, stream,
-      reinterpret_cast<const uint4*>(X), part_sum, N);
-  launch_kernel_pdl(
+      reinterpret_cast<const uint4*>(X), part_sum, N));
+  C10_CUDA_CHECK(launch_kernel_pdl(
       finalize_mean_dim1_f32_kernel, dim3(BH), dim3(128), 0, stream,
-      part_sum, mean_out, nchunks, N);
+      part_sum, mean_out, nchunks, N));
+}
+
+void launch_mean_dim1_partials_only(
+    const void* X, float* part_sum,
+    int BH, int N, int nchunks, cudaStream_t stream) {
+  C10_CUDA_CHECK(launch_kernel_pdl(
+      mean_dim1_partials_kernel, dim3(BH, nchunks), dim3(256), 0, stream,
+      reinterpret_cast<const uint4*>(X), part_sum, N));
 }
 
 // ============================================================================
@@ -910,9 +906,9 @@ void launch_compute_s_glob_3(
   int num_u4_k_per_bh = (N_k * 128) / 8;
   int nchunks = (BH * 3 < 188) ? ((188 + BH * 3 - 1) / (BH * 3)) : 1;
   if (nchunks > 8) nchunks = 8;
-  cudaMemsetAsync(s_q, 0, BH * sizeof(float), stream);
-  cudaMemsetAsync(s_k, 0, BH * sizeof(float), stream);
-  cudaMemsetAsync(s_v, 0, BH * sizeof(float), stream);
+  C10_CUDA_CHECK(cudaMemsetAsync(s_q, 0, BH * sizeof(float), stream));
+  C10_CUDA_CHECK(cudaMemsetAsync(s_k, 0, BH * sizeof(float), stream));
+  C10_CUDA_CHECK(cudaMemsetAsync(s_v, 0, BH * sizeof(float), stream));
   dim3 grid(BH, 3, nchunks);
   dim3 block(256);
   compute_s_glob_3_amax_kernel<<<grid, block, 0, stream>>>(
@@ -923,29 +919,22 @@ void launch_compute_s_glob_3(
       reinterpret_cast<uint32_t*>(s_k),
       reinterpret_cast<uint32_t*>(s_v),
       num_u4_q_per_bh, num_u4_k_per_bh);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
   finalize_s_glob_3_kernel<<<(BH + 255) / 256, 256, 0, stream>>>(s_q, s_k, s_v, BH);
-}
-
-void launch_single_sglob_amax_only(
-    const void* X_rot, float* amax_out, int BH, int N_stride, int N_valid, cudaStream_t stream) {
-  int T = (N_valid + 127) / 128;
-  dim3 grid(T, BH);
-  dim3 block(256);
-  launch_kernel_pdl(
-      single_sglob_amax_kernel, grid, block, 0, stream,
-      reinterpret_cast<const uint4*>(X_rot), reinterpret_cast<uint32_t*>(amax_out), N_stride, N_valid);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void launch_single_sglob(
     const void* X_rot, float* s_out, int BH, int N_stride, int N_valid, cudaStream_t stream) {
   int T = (N_valid + 127) / 128;
-  cudaMemsetAsync(s_out, 0, BH * sizeof(float), stream);
+  C10_CUDA_CHECK(cudaMemsetAsync(s_out, 0, BH * sizeof(float), stream));
   dim3 grid(T, BH);
   dim3 block(256);
-  launch_kernel_pdl(
+  C10_CUDA_CHECK(launch_kernel_pdl(
       single_sglob_amax_kernel, grid, block, 0, stream,
-      reinterpret_cast<const uint4*>(X_rot), reinterpret_cast<uint32_t*>(s_out), N_stride, N_valid);
+      reinterpret_cast<const uint4*>(X_rot), reinterpret_cast<uint32_t*>(s_out), N_stride, N_valid));
   finalize_s_glob_1_kernel<<<(BH + 255) / 256, 256, 0, stream>>>(s_out, BH);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 int k_smooth_stats_l2_nchunks(int BH, int N_valid) {
@@ -967,12 +956,12 @@ void launch_k_smooth_stats_l2(
   float* k_part_sum = k_partials;
   float* k_part_min = k_partials + stride_part;
   float* k_part_max = k_partials + stride_part * 2;
-  launch_kernel_pdl(
+  C10_CUDA_CHECK(launch_kernel_pdl(
       k_mean_minmax_partials_kernel, dim3(BH, nchunks), dim3(256), 0, stream,
-      reinterpret_cast<const uint4*>(K_rot), k_part_sum, k_part_min, k_part_max, N_stride, N_valid);
-  launch_kernel_pdl(
+      reinterpret_cast<const uint4*>(K_rot), k_part_sum, k_part_min, k_part_max, N_stride, N_valid));
+  C10_CUDA_CHECK(launch_kernel_pdl(
       finalize_k_sglob_from_partials_kernel, dim3(BH), dim3(128), 0, stream,
-      k_part_sum, k_part_min, k_part_max, k_mean_rot, s_k, nchunks, N_valid);
+      k_part_sum, k_part_min, k_part_max, k_mean_rot, s_k, nchunks, N_valid));
 }
 
 void launch_qk_smooth_stats(
@@ -985,9 +974,9 @@ void launch_qk_smooth_stats(
   if (max_chunks < 1) max_chunks = 1;
   if (nchunks > max_chunks) nchunks = max_chunks;
 
-  cudaMemsetAsync(s_q, 0, BH * sizeof(float), stream);
-  cudaMemsetAsync(s_k, 0, BH * sizeof(float), stream);
-  cudaMemsetAsync(k_mean_rot, 0, size_t(BH) * 128 * sizeof(float), stream);
+  C10_CUDA_CHECK(cudaMemsetAsync(s_q, 0, BH * sizeof(float), stream));
+  C10_CUDA_CHECK(cudaMemsetAsync(s_k, 0, BH * sizeof(float), stream));
+  C10_CUDA_CHECK(cudaMemsetAsync(k_mean_rot, 0, size_t(BH) * 128 * sizeof(float), stream));
 
   dim3 grid(BH, nchunks);
   dim3 block(256);
@@ -996,12 +985,15 @@ void launch_qk_smooth_stats(
       reinterpret_cast<const uint4*>(K_rot),
       reinterpret_cast<uint32_t*>(s_q),
       k_mean_rot, N, N_valid);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
   k_centered_sglob_kernel<<<grid, block, 0, stream>>>(
       reinterpret_cast<const uint4*>(K_rot),
       k_mean_rot,
       reinterpret_cast<uint32_t*>(s_k),
       N, N_valid);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
   finalize_s_glob_2_kernel<<<(BH + 255) / 256, 256, 0, stream>>>(s_q, s_k, BH);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void launch_qk_global_smooth_bk(
@@ -1015,10 +1007,10 @@ void launch_qk_global_smooth_bk(
   if (max_chunks < 1) max_chunks = 1;
   if (nchunks > max_chunks) nchunks = max_chunks;
 
-  cudaMemsetAsync(s_q, 0, BH * sizeof(float), stream);
-  cudaMemsetAsync(s_k, 0, BH * sizeof(float), stream);
-  cudaMemsetAsync(q_mean_rot, 0, size_t(BH) * 128 * sizeof(float), stream);
-  cudaMemsetAsync(k_mean_rot, 0, size_t(BH) * 128 * sizeof(float), stream);
+  C10_CUDA_CHECK(cudaMemsetAsync(s_q, 0, BH * sizeof(float), stream));
+  C10_CUDA_CHECK(cudaMemsetAsync(s_k, 0, BH * sizeof(float), stream));
+  C10_CUDA_CHECK(cudaMemsetAsync(q_mean_rot, 0, size_t(BH) * 128 * sizeof(float), stream));
+  C10_CUDA_CHECK(cudaMemsetAsync(k_mean_rot, 0, size_t(BH) * 128 * sizeof(float), stream));
 
   dim3 grid(BH, nchunks);
   dim3 block(256);
@@ -1026,6 +1018,7 @@ void launch_qk_global_smooth_bk(
       reinterpret_cast<const uint4*>(Q_rot),
       reinterpret_cast<const uint4*>(K_rot),
       q_mean_rot, k_mean_rot, N_q_stride, N_q_valid, N_k_stride, N_k_valid);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
   qk_centered_sglob_and_bk_kernel<<<grid, block, 0, stream>>>(
       reinterpret_cast<const uint4*>(Q_rot),
       reinterpret_cast<const uint4*>(K_rot),
@@ -1034,7 +1027,9 @@ void launch_qk_global_smooth_bk(
       reinterpret_cast<uint32_t*>(s_k),
       reinterpret_cast<__nv_bfloat16*>(b_k),
       N_q_stride, N_q_valid, N_k_stride, N_k_pad, N_k_valid);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
   finalize_s_glob_2_kernel<<<(BH + 255) / 256, 256, 0, stream>>>(s_q, s_k, BH);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void launch_block128_center(
@@ -1046,6 +1041,7 @@ void launch_block128_center(
       reinterpret_cast<__nv_bfloat16*>(X_c),
       reinterpret_cast<__nv_bfloat16*>(X_bar),
       N);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void launch_block128_mu_amax_only(
@@ -1055,34 +1051,35 @@ void launch_block128_mu_amax_only(
   dim3 grid(T, BH);
   dim3 block(256);
   // V_rot is read-only input (rV=0) and amax_v is pre-zeroed -> DO_PDL_WAIT=false overlaps pack_qk<K>
-  launch_kernel_pdl(
+  C10_CUDA_CHECK(launch_kernel_pdl(
       block128_center_f32_sglob_kernel<false, false>, grid, block, 0, stream,
       reinterpret_cast<const __nv_bfloat16*>(V_rot),
       static_cast<__nv_bfloat16*>(nullptr),
-      mu_tilde, reinterpret_cast<uint32_t*>(amax_v), N_stride, N_valid, T);
+      mu_tilde, reinterpret_cast<uint32_t*>(amax_v), N_stride, N_valid, T));
 }
 
 void launch_block128_center_f32_sglob(
     const void* V_rot, void* V_rot_c, float* mu_tilde, float* s_v,
     int BH, int N_stride, int N_valid, cudaStream_t stream) {
   int T = (N_valid + 127) / 128;
-  cudaMemsetAsync(s_v, 0, BH * sizeof(float), stream);
+  C10_CUDA_CHECK(cudaMemsetAsync(s_v, 0, BH * sizeof(float), stream));
   dim3 grid(T, BH);
   dim3 block(256);
   if (V_rot_c != nullptr) {
-    launch_kernel_pdl(
+    C10_CUDA_CHECK(launch_kernel_pdl(
         block128_center_f32_sglob_kernel<true>, grid, block, 0, stream,
         reinterpret_cast<const __nv_bfloat16*>(V_rot),
         reinterpret_cast<__nv_bfloat16*>(V_rot_c),
-        mu_tilde, reinterpret_cast<uint32_t*>(s_v), N_stride, N_valid, T);
+        mu_tilde, reinterpret_cast<uint32_t*>(s_v), N_stride, N_valid, T));
   } else {
-    launch_kernel_pdl(
+    C10_CUDA_CHECK(launch_kernel_pdl(
         block128_center_f32_sglob_kernel<false>, grid, block, 0, stream,
         reinterpret_cast<const __nv_bfloat16*>(V_rot),
         static_cast<__nv_bfloat16*>(nullptr),
-        mu_tilde, reinterpret_cast<uint32_t*>(s_v), N_stride, N_valid, T);
+        mu_tilde, reinterpret_cast<uint32_t*>(s_v), N_stride, N_valid, T));
   }
   finalize_s_glob_1_kernel<<<(BH + 255) / 256, 256, 0, stream>>>(s_v, BH);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 }  // namespace subfold

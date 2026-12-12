@@ -4,8 +4,8 @@ Blackwell (`sm_120a`) NVFP4 fused attention extension implementing **SubFold-FP4
 
 ## Features
 
-- **Channel-axis subspace folding**: Joint value-weighted covariance basis (`W_QK` with DCT-96 / FWHT-32, plus on-demand `W_V` when value token-norm outliers exceed the threshold), Global-K / Global-QK smoothing, zero-write Block-128 V centering, and Dual-NVFP4 `192`-dim QK / `160`- or `128`-dim transposed V packing.
-- **Sequence-axis peak peeling & SM120 execution**: Persistent TMA warp-specialized NVFP4 (`m16n8k64`) attention kernel with single-pass online margin peak peeling, packed FP16x2 `ex2.approx.f16x2` softmax, and Programmatic Dependent Launch (PDL) overlap across pre-packing and attention.
+- **Channel-axis subspace folding**: Joint value-weighted covariance basis (`W_QK` with DCT-96 / FWHT-32, plus on-demand `W_V` when value token-norm outliers exceed the threshold), Global-K / Global-QK smoothing, zero-write Block-128 V centering, zero-barrier warp-private BF16 TensorCore rotation (`bmm_rot128`, 4-wave `OutRot`), and paired-row Dual-NVFP4 `192`-dim QK / `160`- or `128`-dim transposed V packing.
+- **Sequence-axis peak peeling & SM120 execution**: Persistent TMA warp-specialized NVFP4 (`m16n8k64`) attention kernel with 2-warp dual-barrier ping-pong, single-pass online margin peak peeling, exact FP32 `MUFU.EX2` online softmax, generalized multi-wave tail Split-K, and Programmatic Dependent Launch (PDL) overlap across pre-packing and attention.
 
 ## Directory Layout
 

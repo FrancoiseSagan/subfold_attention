@@ -5,13 +5,13 @@ Implements both axes of SubFold-FP4:
   - Channel Axis: Zero-write Block-128 V centering, Global-K-Smooth or Global-QK-Smooth
     (with 1D bias b_K [BH, N]), joint value-weighted covariance basis, and 192/160 (or 192/128)
     dual-NVFP4 packing.
-  - Sequence Axis: Single-pass online margin peak peeling (delta=0 default) + Blackwell
-    2x-throughput ex2.approx.f16x2 softmax + FP32 subspace folding.
+  - Sequence Axis: Single-pass online margin peak peeling (delta=0 default), exact FP32
+    MUFU.EX2 online softmax, 2-warp dual-barrier ping-pong, and generalized tail Split-K.
 """
+
 from __future__ import annotations
 
 import math
-from typing import Optional, Tuple, Union
 
 import torch
 import torch.nn.functional as F
@@ -27,21 +27,26 @@ from .basis import (
 
 
 def _resolve_fast_path_bases(
+    ext,
     q3: torch.Tensor,
     k3: torch.Tensor,
     v3: torch.Tensor,
     *,
-    req_v_fold: Union[bool, str],
+    req_v_fold: bool | str,
     basis_mode: str,
     use_q_smooth: bool,
-    cache: Optional[SubFoldBasisCache],
+    cache: SubFoldBasisCache | None,
     update_cache: bool,
     offline_v: bool,
-) -> Tuple[torch.Tensor, Optional[torch.Tensor], bool]:
+) -> tuple[torch.Tensor, torch.Tensor | None, bool, torch.Tensor | None]:
     """Lookup or recompute (W_qk, W_v) and determine whether V subspace folding is enabled."""
     if cache is not None and (not update_cache) and (cache.W_qk is not None):
         if req_v_fold == "auto":
-            eff_v_fold = bool(cache.use_v_fold) if cache.use_v_fold is not None else (cache.W_v is not None)
+            eff_v_fold = (
+                bool(cache.use_v_fold)
+                if cache.use_v_fold is not None
+                else (cache.W_v is not None)
+            )
         else:
             eff_v_fold = bool(req_v_fold)
         cache_hit = (not eff_v_fold) or offline_v or (cache.W_v is not None)
@@ -50,9 +55,21 @@ def _resolve_fast_path_bases(
         eff_v_fold = False
 
     if cache_hit:
-        return cache.W_qk, cache.W_v, eff_v_fold
+        return cache.W_qk, cache.W_v, eff_v_fold, None
 
-    basis_v_arg: Union[bool, str] = False if offline_v else req_v_fold
+    # Compute FP32 K mean once when refreshing on the default zero-pad path so
+    # both basis subsampling and prepack_qkv_fast share a single K scan.
+    k_mean_f32: torch.Tensor | None = None
+    if (
+        (not use_q_smooth)
+        and hasattr(ext, "fast_mean_dim1_f32")
+        and k3.is_cuda
+        and k3.dtype == torch.bfloat16
+        and k3.shape[-1] == 128
+    ):
+        k_mean_f32 = ext.fast_mean_dim1_f32(k3.contiguous())
+
+    basis_v_arg: bool | str = False if offline_v else req_v_fold
     W_qk, W_v = compute_subfold_bases(
         q3,
         k3,
@@ -61,6 +78,7 @@ def _resolve_fast_path_bases(
         compute_v_basis=basis_v_arg,
         center_q=use_q_smooth,
         center_k=True,
+        k_mean_f32=k_mean_f32,
     )
     if offline_v:
         eff_v_fold = req_v_fold is True
@@ -71,7 +89,7 @@ def _resolve_fast_path_bases(
         cache.W_qk = W_qk
         cache.W_v = W_v
         cache.use_v_fold = eff_v_fold
-    return W_qk, W_v, eff_v_fold
+    return W_qk, W_v, eff_v_fold, k_mean_f32
 
 
 def _run_zero_pad_fast_path(
@@ -89,16 +107,17 @@ def _run_zero_pad_fast_path(
     use_4over6_qkv: bool,
     use_4over6_p: bool,
     use_q_smooth: bool,
-    v_fold: Union[bool, str],
+    v_fold: bool | str,
     basis_mode: str,
-    cache: Optional[SubFoldBasisCache],
+    cache: SubFoldBasisCache | None,
     update_cache: bool,
     offline_v: bool,
 ) -> torch.Tensor:
     """Zero-pad fast path avoiding F.pad input copies and output slice copies."""
     BH, _, D = q3.shape
-    req_v_fold: Union[bool, str] = True if use_q_smooth else v_fold
-    W_qk, W_v, eff_v_fold = _resolve_fast_path_bases(
+    req_v_fold: bool | str = True if use_q_smooth else v_fold
+    W_qk, W_v, eff_v_fold, k_mean_f32 = _resolve_fast_path_bases(
+        ext,
         q3,
         k3,
         v3,
@@ -110,51 +129,108 @@ def _run_zero_pad_fast_path(
         offline_v=offline_v,
     )
 
+    eff_bf16_peel = peel_enabled and bf16_peel_read
     if use_q_smooth:
         Q_rot = torch.bmm(q3, W_qk).contiguous()
         K_rot = torch.bmm(k3, W_qk).contiguous()
-        s_q_glob, s_k_glob, q_mean_rot, k_mean_rot, b_k = ext.qk_global_smooth_bk(Q_rot, K_rot, N_k, N_q)
-        Q_fp4, Q_sf = ext.pack_qk_192(Q_rot, s_q_glob, True, use_4over6_qkv, q_mean_rot, N_q)
+        s_q_glob, s_k_glob, q_mean_rot, k_mean_rot, b_k = ext.qk_global_smooth_bk(
+            Q_rot, K_rot, N_k, N_q
+        )
+        Q_fp4, Q_sf = ext.pack_qk_192(
+            Q_rot, s_q_glob, True, use_4over6_qkv, q_mean_rot, N_q
+        )
         del Q_rot
-        K_fp4, K_sf = ext.pack_qk_192(K_rot, s_k_glob, False, use_4over6_qkv, k_mean_rot, N_k)
+        K_fp4, K_sf = ext.pack_qk_192(
+            K_rot, s_k_glob, False, use_4over6_qkv, k_mean_rot, N_k
+        )
         del K_rot
         V_rot = v3 if offline_v else torch.bmm(v3, W_v).contiguous()
         mu_tilde, s_v_glob = ext.v_block128_mu_sglob(V_rot, N_k)
-        V_fp4_t, V_sf_t = ext.pack_v_160_transposed(V_rot, s_v_glob, use_4over6_qkv, mu_tilde, N_k, True)
+        V_fp4_t, V_sf_t = ext.pack_v_160_transposed(
+            V_rot, s_v_glob, use_4over6_qkv, mu_tilde, N_k, True
+        )
         O_128 = ext.subfold_attn_sm120(
-            Q_fp4, Q_sf, K_fp4, K_sf, V_fp4_t, V_sf_t,
-            V_rot if bf16_peel_read else None,
-            b_k, None, mu_tilde,
-            s_q_glob, s_k_glob, s_v_glob,
-            inv_sqrt_d, float(peel_delta),
-            peel_enabled, bf16_peel_read, use_4over6_p,
-            N_k, True, N_q,
+            Q_fp4,
+            Q_sf,
+            K_fp4,
+            K_sf,
+            V_fp4_t,
+            V_sf_t,
+            V_rot if eff_bf16_peel else None,
+            b_k,
+            None,
+            mu_tilde,
+            s_q_glob,
+            s_k_glob,
+            s_v_glob,
+            inv_sqrt_d,
+            float(peel_delta),
+            peel_enabled,
+            eff_bf16_peel,
+            use_4over6_p,
+            N_k,
+            True,
+            N_q,
         )
     else:
         # L2-resident head-chunked Q -> K -> V rotate, stats, and NVFP4 pack pipeline.
+        # 48 MB keeps rotated scratch resident inside SM120 L2 across 16K..111K sequences.
+        l2_budget_mb = 48
         (
-            Q_fp4, Q_sf, s_q_glob,
-            K_fp4, K_sf, s_k_glob,
-            V_fp4_t, V_sf_t, mu_tilde, s_v_glob,
+            Q_fp4,
+            Q_sf,
+            s_q_glob,
+            K_fp4,
+            K_sf,
+            s_k_glob,
+            V_fp4_t,
+            V_sf_t,
+            mu_tilde,
+            s_v_glob,
             V_rot,
         ) = ext.prepack_qkv_fast(
-            q3, k3, v3, W_qk,
+            q3,
+            k3,
+            v3,
+            W_qk,
             None if (not eff_v_fold or offline_v) else W_v,
-            use_4over6_qkv, eff_v_fold, bf16_peel_read,
-            64,
+            use_4over6_qkv,
+            eff_v_fold,
+            eff_bf16_peel,
+            l2_budget_mb,
+            k_mean_f32,
         )
         O_128 = ext.subfold_attn_sm120(
-            Q_fp4, Q_sf, K_fp4, K_sf, V_fp4_t, V_sf_t,
+            Q_fp4,
+            Q_sf,
+            K_fp4,
+            K_sf,
+            V_fp4_t,
+            V_sf_t,
             V_rot,
-            None, None, mu_tilde,
-            s_q_glob, s_k_glob, s_v_glob,
-            inv_sqrt_d, float(peel_delta),
-            peel_enabled, bf16_peel_read, use_4over6_p,
-            N_k, eff_v_fold, N_q,
+            None,
+            None,
+            mu_tilde,
+            s_q_glob,
+            s_k_glob,
+            s_v_glob,
+            inv_sqrt_d,
+            float(peel_delta),
+            peel_enabled,
+            eff_bf16_peel,
+            use_4over6_p,
+            N_k,
+            eff_v_fold,
+            N_q,
         )
 
     if eff_v_fold and (not offline_v):
-        if hasattr(ext, "bmm_rot128_wt") and O_128.is_cuda and D == 128 and (BH * N_q <= 524288):
+        if (
+            hasattr(ext, "bmm_rot128_wt")
+            and O_128.is_cuda
+            and D == 128
+            and (BH * N_q <= 524288)
+        ):
             return ext.bmm_rot128_wt(O_128, W_v)
         return torch.bmm(O_128, W_v.transpose(1, 2))
     return O_128
@@ -175,7 +251,7 @@ def _run_bicenter_bias_path(
     use_4over6_qkv: bool,
     use_4over6_p: bool,
     basis_mode: str,
-    cache: Optional[SubFoldBasisCache],
+    cache: SubFoldBasisCache | None,
     update_cache: bool,
     offline_v: bool,
 ) -> torch.Tensor:
@@ -196,7 +272,12 @@ def _run_bicenter_bias_path(
         dS_q[:, :, N_k:] = -1e4
     dS_k = torch.bmm(K_bar, q3.transpose(1, 2))
 
-    if cache is not None and (not update_cache) and (cache.W_qk is not None) and (cache.W_v is not None):
+    if (
+        cache is not None
+        and (not update_cache)
+        and (cache.W_qk is not None)
+        and (cache.W_v is not None)
+    ):
         W_qk, W_v = cache.W_qk, cache.W_v
     else:
         W_qk, W_v = compute_subfold_bases(
@@ -207,7 +288,9 @@ def _run_bicenter_bias_path(
             compute_v_basis=True,
         )
         if cache is not None:
-            cache.W_qk, cache.W_v = W_qk, W_v
+            cache.W_qk = W_qk
+            cache.W_v = W_v
+            cache.use_v_fold = True
 
     Q_rot = torch.bmm(Q_c, W_qk).contiguous()
     K_rot = torch.bmm(K_c, W_qk).contiguous()
@@ -221,16 +304,33 @@ def _run_bicenter_bias_path(
     s_q_glob, s_k_glob, s_v_glob = ext.compute_s_glob_3(Q_rot, K_rot, V_rot)
     Q_fp4, Q_sf = ext.pack_qk_192(Q_rot, s_q_glob, True, use_4over6_qkv, None, N_q)
     K_fp4, K_sf = ext.pack_qk_192(K_rot, s_k_glob, False, use_4over6_qkv, None, N_k)
-    V_fp4_t, V_sf_t = ext.pack_v_160_transposed(V_rot, s_v_glob, use_4over6_qkv, None, N_k, True)
+    V_fp4_t, V_sf_t = ext.pack_v_160_transposed(
+        V_rot, s_v_glob, use_4over6_qkv, None, N_k, True
+    )
 
+    eff_bf16_peel = peel_enabled and bf16_peel_read
     O_128 = ext.subfold_attn_sm120(
-        Q_fp4, Q_sf, K_fp4, K_sf, V_fp4_t, V_sf_t,
-        V_rot if bf16_peel_read else None,
-        dS_q, dS_k, mu_tilde,
-        s_q_glob, s_k_glob, s_v_glob,
-        inv_sqrt_d, float(peel_delta),
-        peel_enabled, bf16_peel_read, use_4over6_p,
-        N_k, True, N_q,
+        Q_fp4,
+        Q_sf,
+        K_fp4,
+        K_sf,
+        V_fp4_t,
+        V_sf_t,
+        V_rot if eff_bf16_peel else None,
+        dS_q,
+        dS_k,
+        mu_tilde,
+        s_q_glob,
+        s_k_glob,
+        s_v_glob,
+        inv_sqrt_d,
+        float(peel_delta),
+        peel_enabled,
+        eff_bf16_peel,
+        use_4over6_p,
+        N_k,
+        True,
+        N_q,
     )
 
     O_out = O_128 if offline_v else torch.bmm(O_128, W_v.transpose(1, 2))
@@ -249,9 +349,9 @@ def subfold_fp4_attention(
     use_4over6_p: bool = False,
     use_bias: bool = False,
     use_q_smooth: bool = False,
-    v_fold: Union[bool, str] = "auto",
+    v_fold: bool | str = "auto",
     basis_mode: str = "sum_cov",
-    cache: Optional[SubFoldBasisCache] = None,
+    cache: SubFoldBasisCache | None = None,
     update_cache: bool = True,
     offline_v: bool = False,
 ) -> torch.Tensor:
@@ -274,7 +374,9 @@ def subfold_fp4_attention(
     )
     B, H, N_q, D = Q.shape
     N_k = K.shape[2]
-    assert N_q > 0 and N_k > 0, f"Sequence lengths must be positive: N_q={N_q}, N_k={N_k}"
+    assert B > 0 and H > 0 and N_q > 0 and N_k > 0, (
+        f"Batch, head, and sequence dimensions must be positive: B={B}, H={H}, N_q={N_q}, N_k={N_k}"
+    )
     BH = B * H
     inv_sqrt_d = 1.0 / math.sqrt(D)
 
@@ -284,7 +386,10 @@ def subfold_fp4_attention(
 
     if not use_bias:
         O_out = _run_zero_pad_fast_path(
-            ext, q3, k3, v3,
+            ext,
+            q3,
+            k3,
+            v3,
             N_q=N_q,
             N_k=N_k,
             inv_sqrt_d=inv_sqrt_d,
@@ -302,7 +407,10 @@ def subfold_fp4_attention(
         )
     else:
         O_out = _run_bicenter_bias_path(
-            ext, q3, k3, v3,
+            ext,
+            q3,
+            k3,
+            v3,
             N_q=N_q,
             N_k=N_k,
             inv_sqrt_d=inv_sqrt_d,

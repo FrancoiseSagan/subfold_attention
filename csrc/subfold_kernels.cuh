@@ -13,9 +13,6 @@ void launch_compute_s_glob_3(
     float* s_q, float* s_k, float* s_v,
     int BH, int N_q, int N_k, cudaStream_t stream);
 
-void launch_single_sglob_amax_only(
-    const void* X_rot, float* amax_out, int BH, int N, int N_valid, cudaStream_t stream);
-
 void launch_single_sglob(
     const void* X_rot, float* s_out, int BH, int N, int N_valid, cudaStream_t stream);
 
@@ -54,6 +51,10 @@ void launch_fast_mean_dim1_f32(
     const void* X, float* mean_out, float* part_sum,
     int BH, int N, int nchunks, cudaStream_t stream);
 
+void launch_mean_dim1_partials_only(
+    const void* X, float* part_sum,
+    int BH, int N, int nchunks, cudaStream_t stream);
+
 // ============================================================================
 // BF16 TensorCore Rotation GEMM + Fused Stats (subfold_rotate.cu)
 // ============================================================================
@@ -64,7 +65,8 @@ void launch_bmm_rot128_q_amax(
 void launch_bmm_rot128_k_centered_amax(
     const void* X, const void* W, void* Y,
     float* amax_k, const float* k_mean_raw,
-    int BH, int N_valid, int wait_prior_pdl, cudaStream_t stream);
+    int BH, int N_valid, int wait_prior_pdl, cudaStream_t stream,
+    int k_mean_nchunks = 0);
 
 void launch_bmm_rot128_v_stats(
     const void* X, const void* W, void* Y, float* mu_tilde, float* amax_v,
@@ -106,7 +108,7 @@ void launch_basis_subsample_qkv(
     const void* q_mean, const void* k_mean,
     void* qs_out, void* ks_out, void* vs_out, float* vn_out,
     int BH, int N, int n_blks, int blk_stride, int n_sel_blks, int rem, int N_sub,
-    cudaStream_t stream);
+    cudaStream_t stream, bool km_is_f32 = false);
 
 void launch_basis_subsample_single(
     const void* X_in, const void* x_mean,
@@ -118,7 +120,11 @@ void launch_basis_subsample_kv(
     const void* K_in, const void* V_in, const void* k_mean,
     void* ks_out, void* vs_out, float* vn_out,
     int BH, int N, int n_blks, int blk_stride, int n_sel_blks, int rem, int N_sub,
-    cudaStream_t stream);
+    cudaStream_t stream, bool km_is_f32 = false);
+
+void launch_fast_vmed_f32(
+    const float* vn, float* vmed_out,
+    int BH, int N_sub, int stride, cudaStream_t stream);
 
 void launch_batched_cholesky_trsm(
     const float* G, const float* Y, float* out, int32_t* bad_flag,
@@ -135,9 +141,10 @@ void launch_scale_ks_by_vn_inplace(
     void* ks, const float* vn, const float* vmed, float* tok_p2m_out,
     int BH, int N_sub, cudaStream_t stream);
 
-void launch_fused_subspace_iter_32(
+void launch_fused_subspace_and_ortho(
     const void* CQ, const void* CK, const void* CV,
-    float* U32_out, int BH, bool has_v, bool is_bf16, int basis_mode, int n_iter, cudaStream_t stream);
+    float* U32_out, float* U_perp_out,
+    int BH, bool has_v, bool is_bf16, int basis_mode, int n_iter, cudaStream_t stream);
 
 void launch_pack_W_bf16_fwht(
     const float* U_perp_rot, const float* U_perp_v, const float* U32,

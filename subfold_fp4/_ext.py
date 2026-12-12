@@ -1,4 +1,5 @@
 """Lazy loader for the compiled SubFold-FP4 SM120 CUDA extension."""
+
 from __future__ import annotations
 
 from build import build_extension
